@@ -4,7 +4,6 @@ Shared setup utilities for RBM training.
 This file contains setup functions that can be reused across different training scripts.
 """
 
-from unsloth import FastVisionModel
 
 import json
 import os
@@ -496,6 +495,14 @@ def _load_base_model_with_unsloth(
     Returns:
         Tuple of (base_model, tokenizer)
     """
+    try:
+        from unsloth import FastVisionModel
+    except (ImportError, NotImplementedError) as exc:
+        raise RuntimeError(
+            "Unsloth is unavailable on this accelerator. Set model.use_unsloth=false "
+            "to use the standard Transformers model loader."
+        ) from exc
+
     logger.info("Using Unsloth for faster training with Qwen model")
 
     # Load model with unsloth
@@ -1399,6 +1406,9 @@ def setup_batch_collator(
         "prog_pref": cfg.training.predict_pref_progress,
         "use_per_frame_progress_token": getattr(cfg.data, "use_per_frame_progress_token", False),
         "shuffle_progress_frames": cfg.data.shuffle_progress_frames,
+        "conditioning_mode": getattr(cfg.data, "conditioning_mode", "language"),
+        "language_condition_dropout_prob": getattr(cfg.data, "language_condition_dropout_prob", 0.0),
+        "context_condition_dropout_prob": getattr(cfg.data, "context_condition_dropout_prob", 0.0),
         "inference": is_eval,
     }
     # Check for unsupported Molmo2 video mode

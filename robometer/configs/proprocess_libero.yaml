@@ -1,0 +1,28 @@
+train_datasets:
+  - abraranwar/libero_rfm
+  - ykorkmaz/libero_failure_rfm
+
+train_subsets:
+  - [libero256_10, libero256_goal, libero256_object, libero256_spatial]
+  - [libero_10_failure, libero_goal_failure, libero_object_failure, libero_spatial_failure]
+
+eval_datasets:
+  - abraranwar/libero_rfm
+  - ykorkmaz/libero_failure_rfm
+
+eval_subsets:
+  - [libero256_90]
+  - [libero_90_failure]
+
+max_frames_for_preprocessing: 32
+video_frame_sampling: uniform
+num_proc: 1
+num_threads: 2
+force_reprocess: false
+cache_dir: /mnt/cpfs/cqian/ic-fast-wam/robometer/libero_processed_datasets
+
+precompute_embeddings: false
+embeddings_cache_dir: embeddings
+dinov2_model: facebook/dinov2-base
+sentence_model: sentence-transformers/all-MiniLM-L12-v2
+embedding_batch_size: 64

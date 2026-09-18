@@ -305,7 +305,10 @@ def post_evaluate_batch_npy(
     data["use_frame_steps"] = "true" if use_frame_steps else "false"
     url = eval_server_url.rstrip("/") + "/evaluate_batch_npy"
     resp = requests.post(url, files=files, data=data, timeout=timeout_s)
-    resp.raise_for_status()
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as exc:
+        raise RuntimeError(f"Eval server returned HTTP {resp.status_code}: {resp.text}") from exc
     return resp.json()
 
 

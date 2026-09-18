@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import yaml
 from accelerate.state import AcceleratorState
 from huggingface_hub import HfApi, snapshot_download
@@ -71,78 +72,88 @@ def _save_trainer_checkpoint_files(
     step: int | None = None,
 ) -> None:
     """Save a trainer checkpoint, including PEFT adapters and RBM heads when present."""
-    os.makedirs(ckpt_dir, exist_ok=True)
+    is_main_process = trainer.is_world_process_zero() and is_rank_0()
+
+    if is_main_process:
+        os.makedirs(ckpt_dir, exist_ok=True)
+    if dist.is_initialized():
+        dist.barrier()
 
     model = trainer.model
     peft_target, peft_module = _get_rbm_peft_target(model)
 
     if peft_module is not None:
-        logger.info(f"Detected PEFT target '{peft_target}' - saving full model snapshot and adapter metadata")
+        if is_main_process:
+            logger.info(f"Detected PEFT target '{peft_target}' - saving full model snapshot and adapter metadata")
+        # FSDP state-dict collection is collective, so every rank must call save_model.
         trainer.save_model(ckpt_dir)
-        peft_module.save_pretrained(ckpt_dir)
+        if is_main_process:
+            peft_module.save_pretrained(ckpt_dir)
 
-        peft_meta_path = os.path.join(ckpt_dir, "peft_target_module.json")
-        with open(peft_meta_path, "w") as f:
-            json.dump({"target_module": peft_target, "adapter_dir": "."}, f, indent=2)
-        logger.info(f"Saved PEFT target metadata to {peft_meta_path}")
+            peft_meta_path = os.path.join(ckpt_dir, "peft_target_module.json")
+            with open(peft_meta_path, "w") as f:
+                json.dump({"target_module": peft_target, "adapter_dir": "."}, f, indent=2)
+            logger.info(f"Saved PEFT target metadata to {peft_meta_path}")
 
-        rbm_state_dict = {}
-        for name, param in model.named_parameters():
-            if (
-                "progress_head" in name
-                or "preference_head" in name
-                or "similarity_head" in name
-                or "success_head" in name
-            ):
-                rbm_state_dict[name] = param.data.cpu()
-            elif "frame_pool_attn" in name or "video_proj" in name or "text_proj" in name:
-                rbm_state_dict[name] = param.data.cpu()
+            rbm_state_dict = {}
+            for name, param in model.named_parameters():
+                if (
+                    "progress_head" in name
+                    or "preference_head" in name
+                    or "similarity_head" in name
+                    or "success_head" in name
+                ):
+                    rbm_state_dict[name] = param.data.cpu()
+                elif "frame_pool_attn" in name or "video_proj" in name or "text_proj" in name:
+                    rbm_state_dict[name] = param.data.cpu()
 
-        for name, buffer in model.named_buffers():
-            if (
-                "progress_head" in name
-                or "preference_head" in name
-                or "similarity_head" in name
-                or "success_head" in name
-            ):
-                rbm_state_dict[name] = buffer.cpu()
+            for name, buffer in model.named_buffers():
+                if (
+                    "progress_head" in name
+                    or "preference_head" in name
+                    or "similarity_head" in name
+                    or "success_head" in name
+                ):
+                    rbm_state_dict[name] = buffer.cpu()
 
-        if rbm_state_dict:
-            from safetensors.torch import save_file
+            if rbm_state_dict:
+                from safetensors.torch import save_file
 
-            custom_heads_path = os.path.join(ckpt_dir, "custom_heads.safetensors")
-            save_file(rbm_state_dict, custom_heads_path)
-            logger.info(f"Saved {len(rbm_state_dict)} custom head parameters to {custom_heads_path}")
+                custom_heads_path = os.path.join(ckpt_dir, "custom_heads.safetensors")
+                save_file(rbm_state_dict, custom_heads_path)
+                logger.info(f"Saved {len(rbm_state_dict)} custom head parameters to {custom_heads_path}")
 
-        adapter_config_path = os.path.join(ckpt_dir, "adapter_config.json")
-        adapter_model_paths = [
-            os.path.join(ckpt_dir, "adapter_model.safetensors"),
-            os.path.join(ckpt_dir, "adapter_model.bin"),
-        ]
+            adapter_config_path = os.path.join(ckpt_dir, "adapter_config.json")
+            adapter_model_paths = [
+                os.path.join(ckpt_dir, "adapter_model.safetensors"),
+                os.path.join(ckpt_dir, "adapter_model.bin"),
+            ]
 
-        if os.path.exists(adapter_config_path):
-            logger.info(f"PEFT adapter config saved to {adapter_config_path}")
-        else:
-            logger.warning(f"PEFT adapter config not found at {adapter_config_path}")
+            if os.path.exists(adapter_config_path):
+                logger.info(f"PEFT adapter config saved to {adapter_config_path}")
+            else:
+                logger.warning(f"PEFT adapter config not found at {adapter_config_path}")
 
-        adapter_model_found = any(os.path.exists(p) for p in adapter_model_paths)
-        if adapter_model_found:
-            adapter_path = next(p for p in adapter_model_paths if os.path.exists(p))
-            logger.info(f"PEFT adapter weights saved to {adapter_path}")
-        else:
-            logger.warning("PEFT adapter weights file not found - adapter weights may not have been saved correctly")
+            adapter_model_found = any(os.path.exists(p) for p in adapter_model_paths)
+            if adapter_model_found:
+                adapter_path = next(p for p in adapter_model_paths if os.path.exists(p))
+                logger.info(f"PEFT adapter weights saved to {adapter_path}")
+            else:
+                logger.warning("PEFT adapter weights file not found - adapter weights may not have been saved correctly")
     else:
-        logger.info("Detected non-PEFT model - using standard save_model()")
+        if is_main_process:
+            logger.info("Detected non-PEFT model - using standard save_model()")
+        # FSDP state-dict collection is collective, so every rank must call save_model.
         trainer.save_model(ckpt_dir)
 
-    if args.should_save:
+    if is_main_process and args.should_save:
         os.makedirs(args.output_dir, exist_ok=True)
         trainer.save_state()
         trainer_state_src = os.path.join(args.output_dir, "trainer_state.json")
         if os.path.exists(trainer_state_src):
             shutil.copy(trainer_state_src, ckpt_dir)
 
-    if metrics is not None:
+    if is_main_process and metrics is not None:
         metrics_file = os.path.join(ckpt_dir, "metrics.json")
         metrics_to_save = {
             "step": step,
@@ -152,7 +163,10 @@ def _save_trainer_checkpoint_files(
             json.dump(metrics_to_save, f, indent=2)
         logger.info(f"📊 Saved metrics to {metrics_file}")
 
-    _save_training_random_state(trainer, ckpt_dir)
+    if is_main_process:
+        _save_training_random_state(trainer, ckpt_dir)
+    if dist.is_initialized():
+        dist.barrier()
 
 
 def save_final_checkpoint(
@@ -175,8 +189,8 @@ def update_cfg_with_pretrained_ckpt(
 ) -> None:
     """
     When resuming from a HuggingFace (or local) checkpoint, load its config.yaml
-    and update: cfg.model (full replace), and only progress_loss_type and
-    progress_discrete_bins on cfg.loss and cfg.data.
+    and update cfg.model except runtime-selected loading options, and only
+    progress_loss_type and progress_discrete_bins on cfg.loss and cfg.data.
     """
     if not resume_from_checkpoint:
         return
@@ -214,8 +228,9 @@ def update_cfg_with_pretrained_ckpt(
     if not isinstance(loaded, dict):
         return
 
-    # Replace the model config except use_peft; sync only the progress-loss and multi-image fields.
-    model_names = {f.name for f in fields(ModelConfig)} - {"use_peft"}
+    # Preserve runtime-selected loading paths. A checkpoint trained with Unsloth
+    # must still be loadable on accelerators where Unsloth is unavailable.
+    model_names = {f.name for f in fields(ModelConfig)} - {"use_peft", "use_unsloth"}
     progress_loss_fields = {"progress_loss_type", "progress_discrete_bins"}
     loss_names = progress_loss_fields & {f.name for f in fields(LossConfig)}
     data_sync_fields = progress_loss_fields | {"use_multi_image", "use_per_frame_progress_token"}
@@ -256,10 +271,17 @@ def resolve_checkpoint_path(checkpoint_path: str | None, hub_token: str | None =
     if not checkpoint_path:
         return None
 
-    # If it's a local path, return as-is
+    # Resolve existing local paths before interpreting a slash as a Hub repo.
+    # This also handles relative directories with a trailing slash.
+    expanded_path = os.path.expanduser(checkpoint_path)
+    if os.path.exists(expanded_path):
+        local_path = os.path.abspath(expanded_path)
+        logger.info(f"Using local checkpoint: {local_path}")
+        return local_path
+
     if checkpoint_path.startswith("/") or checkpoint_path.startswith("./") or checkpoint_path.startswith("../"):
-        logger.info(f"Using local checkpoint: {checkpoint_path}")
-        return checkpoint_path
+        logger.info(f"Using local checkpoint: {expanded_path}")
+        return expanded_path
 
     # Check if it looks like a HuggingFace repo (contains /)
     if "/" in checkpoint_path:
@@ -528,7 +550,7 @@ class SaveBestCallback(TrainerCallback):
         For PEFT models, uses standard PeftModel.save_pretrained() to save adapter weights.
         Also saves custom heads (progress_head, etc.) which are part of the RBM wrapper.
 
-        Note: This should only be called from rank 0 in the current implementation.
+        Every rank must call this under FSDP; only rank 0 writes auxiliary files.
         """
         _save_trainer_checkpoint_files(self._trainer, args, ckpt_dir, metrics=metrics, step=step)
 
@@ -559,10 +581,50 @@ class SaveBestCallback(TrainerCallback):
         Metrics are already gathered across all processes by the trainer before being passed here.
         """
         step = state.global_step
+        main_process = self._is_main_process(self._trainer)
 
-        # Only rank 0 needs to process metrics and save checkpoints
-        if not self._is_main_process(self._trainer):
-            logger.debug("Skipping checkpoint save (not main process)")
+        # Rank 0 decides whether and where to save, then broadcasts that decision.
+        # FSDP full-state collection inside Trainer.save_model() is collective, so
+        # every rank must call it with the same output directory.
+        save_plan = None
+        if main_process and self._trainer:
+            planned_score, _ = self._compute_averaged_score(metrics)
+            planned_score_for_filename = 0.0 if planned_score == float("-inf") else planned_score
+            planned_best_save = (
+                len(self._saved) < self.keep_top_k
+                or planned_score > self._saved[-1][0]
+            )
+            if planned_best_save:
+                metric_short = self._build_metric_short_name()
+                tag = f"{metric_short}={planned_score_for_filename:.4f}_step={step}"
+                save_plan = {"kind": "best", "path": os.path.join(args.output_dir, f"ckpt-{tag}")}
+            elif (
+                self.save_every is not None
+                and step > 0
+                and step % self.save_every == 0
+                and step != self._last_save_step
+                and step != self._last_best_save_step
+            ):
+                metric_short = self._build_metric_short_name()
+                tag = f"latest-{metric_short}={planned_score:.4f}_step={step}"
+                save_plan = {"kind": "latest", "path": os.path.join(args.output_dir, f"ckpt-{tag}")}
+
+        if dist.is_initialized():
+            plan_container = [save_plan]
+            dist.broadcast_object_list(plan_container, src=0)
+            save_plan = plan_container[0]
+
+        if save_plan is not None:
+            self._save_checkpoint_files(
+                args,
+                save_plan["path"],
+                metrics if main_process else None,
+                step,
+            )
+            self._cleanup_memory()
+
+        # Rank 0 alone manages bookkeeping, retention, and optional uploads.
+        if not main_process:
             return control
 
         logger.info(f"SaveBestCallback.on_evaluate called at step {step} with {len(metrics)} metrics")
@@ -610,12 +672,8 @@ class SaveBestCallback(TrainerCallback):
                 f"{metrics_str} (rank {len(self._saved) + 1}/{self.keep_top_k})"
             )
 
-            # Create checkpoint directory
-            os.makedirs(ckpt_dir, exist_ok=True)
-
-            # Save model, trainer state, and metrics
-            self._save_checkpoint_files(args, ckpt_dir, metrics, step)
-            self._cleanup_memory()
+            if save_plan is None or save_plan["kind"] != "best" or save_plan["path"] != ckpt_dir:
+                raise RuntimeError("Distributed checkpoint save plan diverged across callback bookkeeping")
 
             # Track that we saved a best checkpoint at this step
             self._last_best_save_step = step
@@ -696,7 +754,7 @@ class SaveBestCallback(TrainerCallback):
         # Skip if we just saved a best checkpoint at this step
         if self.save_every is not None and state.global_step > 0 and state.global_step % self.save_every == 0:
             if state.global_step != self._last_save_step and state.global_step != self._last_best_save_step:
-                self._save_latest_checkpoint(args, state, metrics)
+                self._save_latest_checkpoint(args, state, metrics, save_files=False)
                 self._last_save_step = state.global_step
             elif state.global_step == self._last_best_save_step:
                 logger.info(
@@ -711,7 +769,13 @@ class SaveBestCallback(TrainerCallback):
 
         return control
 
-    def _save_latest_checkpoint(self, args: TrainingArguments, state: TrainerState, metrics: dict):
+    def _save_latest_checkpoint(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        metrics: dict,
+        save_files: bool = True,
+    ):
         """Save a 'latest' checkpoint with metrics and step in the tag.
         Tracks and deletes the previous 'latest' checkpoint.
 
@@ -740,8 +804,9 @@ class SaveBestCallback(TrainerCallback):
             logger.info(f"🗑️ Removing previous 'latest' checkpoint: {self._previous_latest_ckpt_dir}")
             shutil.rmtree(self._previous_latest_ckpt_dir, ignore_errors=True)
 
-        # Save model, trainer state, and metrics
-        self._save_checkpoint_files(args, ckpt_dir, metrics, step)
+        # The distributed callback may already have collected and saved the model.
+        if save_files:
+            self._save_checkpoint_files(args, ckpt_dir, metrics, step)
         logger.info(f"✅ Saved 'latest' checkpoint at step {step}")
 
         # Upload to Hub if enabled and frequency check passes

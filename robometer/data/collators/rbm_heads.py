@@ -136,6 +136,9 @@ class RBMBatchCollator(BaseCollator):
         prog_pref: bool = False,
         use_per_frame_progress_token: bool = False,
         shuffle_progress_frames: bool = False,
+        conditioning_mode: str = "language",
+        language_condition_dropout_prob: float = 0.0,
+        context_condition_dropout_prob: float = 0.0,
         inference: bool = False,
         **kwargs,
     ):
@@ -166,7 +169,75 @@ class RBMBatchCollator(BaseCollator):
                 "Per-frame progress tokens can only be added in multi-image mode."
             )
         self.shuffle_progress_frames = shuffle_progress_frames
+        self.conditioning_mode = conditioning_mode
+        self.language_condition_dropout_prob = language_condition_dropout_prob
+        self.context_condition_dropout_prob = context_condition_dropout_prob
         self.inference = inference
+
+        if self.conditioning_mode not in {"language", "language_context"}:
+            raise ValueError(f"Unsupported conditioning mode: {self.conditioning_mode!r}")
+        for name, probability in (
+            ("language_condition_dropout_prob", self.language_condition_dropout_prob),
+            ("context_condition_dropout_prob", self.context_condition_dropout_prob),
+        ):
+            if not 0.0 <= probability <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {probability}")
+
+    def _select_conditions(self, has_context: bool) -> tuple[bool, bool]:
+        """Sample condition dropout while guaranteeing at least one available condition."""
+        if self.conditioning_mode != "language_context" or not has_context:
+            return True, False
+        if self.inference:
+            return True, True
+
+        use_language = np.random.random() >= self.language_condition_dropout_prob
+        use_context = np.random.random() >= self.context_condition_dropout_prob
+        if not use_language and not use_context:
+            if np.random.random() < 0.5:
+                use_language = True
+            else:
+                use_context = True
+        return use_language, use_context
+
+    @staticmethod
+    def _build_progress_prompt(task: str, use_language: bool, use_context: bool) -> str:
+        """Build the progress prompt, preserving the original prompt for language-only samples."""
+        if use_language and not use_context:
+            return (
+                f"The task for the robot is '{task}'. Given the trajectory video, predict the task progress at each "
+                "frame, how far along the robot is towards completing the task, a float between 0 and 1, where 0 is "
+                "the starting state and 1 is when the task is completed. If the robot is not performing the same "
+                "task, predict 0 progress."
+            )
+
+        if use_language:
+            prompt = f"The task for the robot is '{task}'. "
+        else:
+            prompt = "Infer the robot task from the context trajectory. "
+        return prompt + (
+            "Given the language annotation or the context trajectory, predict the task progress of the trajectory "
+            "to evaluate at each frame, how far along the robot is towards completing the task, a float between 0 "
+            "and 1, where 0 is the starting state and 1 is when the task is completed. If the robot is not "
+            "performing the task, predict 0 progress."
+        )
+
+    @staticmethod
+    def _build_preference_prompt(task: str, use_language: bool, use_context: bool) -> str:
+        """Build the preference prompt, preserving the original prompt for language-only samples."""
+        if use_language and not use_context:
+            return (
+                f"Given these two trajectories for the task '{task}', evaluate which one makes more progress "
+                "towards the task. Return A for the first trajectory and B for the second trajectory."
+            )
+
+        if use_language:
+            prompt = f"The task for the robot is '{task}'. "
+        else:
+            prompt = "Infer the robot task from the context trajectory. "
+        return prompt + (
+            "Given these two trajectories, evaluate which one makes more progress towards the task. Return A for "
+            "the first trajectory and B for the second trajectory."
+        )
 
     def _prepare_frames_for_conversation(self, frames: List, prefix: str = "tmp") -> tuple[Union[List, str], dict]:
         """
@@ -216,7 +287,11 @@ class RBMBatchCollator(BaseCollator):
             return frames, {}
 
     def _add_vision_content_to_list(
-        self, content_list: List[Dict], frames_or_video: Union[List, str], content_extras: dict
+        self,
+        content_list: List[Dict],
+        frames_or_video: Union[List, str],
+        content_extras: dict,
+        add_progress_tokens: bool = True,
     ) -> None:
         """
         Add vision content (images or video) to a content list.
@@ -235,7 +310,7 @@ class RBMBatchCollator(BaseCollator):
                     **content_extras,
                 })
                 # Add per-frame progress token after each frame if enabled
-                if self.use_per_frame_progress_token:
+                if self.use_per_frame_progress_token and add_progress_tokens:
                     content_list.append({"type": "text", "text": "<|prog_token|>"})
         else:
             # Add video entry
@@ -352,8 +427,15 @@ class RBMBatchCollator(BaseCollator):
         all_messages = []
 
         target_progress_overrides: list[list[float] | None] = []
+        language_condition_used = []
+        context_condition_used = []
+        context_frame_counts = []
 
         for sample in progress_samples:
+            use_language, use_context = self._select_conditions(sample.context_trajectory is not None)
+            language_condition_used.append(use_language)
+            context_condition_used.append(use_context)
+
             # Convert frames to appropriate format using stored shapes
             frames = convert_frames_to_pil_images(sample.trajectory.frames, sample.trajectory.frames_shape)
             target_progress = sample.trajectory.target_progress
@@ -374,11 +456,25 @@ class RBMBatchCollator(BaseCollator):
 
             video_field, content_extras = self._prepare_frames_for_conversation(frames, prefix="tmp_progress")
 
-            # Create conversation for progress evaluation
-            prompt = f"The task for the robot is '{sample.trajectory.task}'. Given the trajectory video, predict the task progress at each frame, how far along the robot is towards completing the task, a float between 0 and 1, where 0 is the starting state and 1 is when the task is completed. If the robot is not performing the same task, predict 0 progress."
+            prompt = self._build_progress_prompt(sample.trajectory.task, use_language, use_context)
 
             # Build content list
             content_list = [{"type": "text", "text": prompt}]
+            if use_context:
+                context_frames = convert_frames_to_pil_images(
+                    sample.context_trajectory.frames, sample.context_trajectory.frames_shape
+                )
+                context_frame_counts.append(len(context_frames))
+                context_field, context_extras = self._prepare_frames_for_conversation(
+                    context_frames, prefix="tmp_context"
+                )
+                content_list.append({"type": "text", "text": "This is a context trajectory for the task. "})
+                self._add_vision_content_to_list(
+                    content_list, context_field, context_extras, add_progress_tokens=False
+                )
+                content_list.append({"type": "text", "text": "This is the trajectory to evaluate. "})
+            else:
+                context_frame_counts.append(0)
             self._add_vision_content_to_list(content_list, video_field, content_extras)
 
             conversation = [
@@ -391,6 +487,9 @@ class RBMBatchCollator(BaseCollator):
             all_messages.append(conversation)
 
         batch_inputs = self._process_conversation(all_messages)
+        batch_inputs["language_condition_used"] = language_condition_used
+        batch_inputs["context_condition_used"] = context_condition_used
+        batch_inputs["context_frame_counts"] = torch.tensor(context_frame_counts, dtype=torch.int32)
         all_have_target_progress = all(tp is not None for tp in target_progress_overrides)
         if all_have_target_progress:
             batch_inputs = self._add_progress_meta(
@@ -465,7 +564,14 @@ class RBMBatchCollator(BaseCollator):
             preference_labels = np.random.randint(0, 2, len(preference_samples))
 
         # Build batch of conversations
+        language_condition_used = []
+        context_condition_used = []
+        context_frame_counts = []
         for i, sample in enumerate(preference_samples):
+            use_language, use_context = self._select_conditions(sample.context_trajectory is not None)
+            language_condition_used.append(use_language)
+            context_condition_used.append(use_context)
+
             # Convert frames to appropriate format using stored shapes
             chosen_frames = convert_frames_to_pil_images(
                 sample.chosen_trajectory.frames, sample.chosen_trajectory.frames_shape
@@ -479,7 +585,7 @@ class RBMBatchCollator(BaseCollator):
             )
             rejected_video_field, _ = self._prepare_frames_for_conversation(rejected_frames, prefix="tmp_rejected")
 
-            prompt = f"Given these two trajectories for the task '{sample.chosen_trajectory.task}', evaluate which one makes more progress towards the task. Return A for the first trajectory and B for the second trajectory."
+            prompt = self._build_preference_prompt(sample.chosen_trajectory.task, use_language, use_context)
 
             if self.prog_pref:
                 # We ask the model to predict both of the task progress and preference
@@ -499,8 +605,22 @@ class RBMBatchCollator(BaseCollator):
             # Build content list
             content_list = [
                 {"type": "text", "text": prompt},
-                {"type": "text", "text": "This is Trajectory A. "},
             ]
+            if use_context:
+                context_frames = convert_frames_to_pil_images(
+                    sample.context_trajectory.frames, sample.context_trajectory.frames_shape
+                )
+                context_frame_counts.append(len(context_frames))
+                context_field, context_extras = self._prepare_frames_for_conversation(
+                    context_frames, prefix="tmp_context"
+                )
+                content_list.append({"type": "text", "text": "This is a context trajectory for the task. "})
+                self._add_vision_content_to_list(
+                    content_list, context_field, context_extras, add_progress_tokens=False
+                )
+            else:
+                context_frame_counts.append(0)
+            content_list.append({"type": "text", "text": "This is Trajectory A. "})
             self._add_vision_content_to_list(content_list, traj_a_field, content_extras)
 
             content_list.extend([
@@ -521,6 +641,9 @@ class RBMBatchCollator(BaseCollator):
             all_messages.append(conversation)
 
         batch_inputs = self._process_conversation(all_messages)
+        batch_inputs["language_condition_used"] = language_condition_used
+        batch_inputs["context_condition_used"] = context_condition_used
+        batch_inputs["context_frame_counts"] = torch.tensor(context_frame_counts, dtype=torch.int32)
         # Use the dynamically generated preference labels based on trajectory order
         batch_inputs["preference_labels"] = torch.tensor(preference_labels, dtype=torch.float32)
         batch_inputs = self._add_preference_meta(batch_inputs, preference_samples)

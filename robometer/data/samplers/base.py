@@ -580,6 +580,7 @@ class RBMBaseSampler:
         frame_indices: List[int] | None = None,
         metadata: Dict[str, Any] | None = None,
         pad_frames: bool = True,
+        truncate_to_max_frames: bool = True,
     ) -> Trajectory:
         """Load, subsample, and optionally pad trajectory data and create a Trajectory object.
 
@@ -589,6 +590,7 @@ class RBMBaseSampler:
             frame_indices: Optional list of specific frame indices to use. If provided, subsample_strategy is ignored.
             metadata: Optional metadata dict to merge into trajectory metadata.
             pad_frames: Whether to pad the trajectory data to max_frames.
+            truncate_to_max_frames: Whether to cap the selected frames at config.max_frames.
 
         Returns:
             Trajectory object with loaded and subsampled data (padded)
@@ -697,7 +699,7 @@ class RBMBaseSampler:
 
         # Subsample uniformly if needed (if we have more frames than max_frames)
         current_frame_count = len(subsampled) if hasattr(subsampled, "__len__") else subsampled.shape[0]
-        if current_frame_count > self.config.max_frames:
+        if truncate_to_max_frames and current_frame_count > self.config.max_frames:
             subsampled, frame_indices_subsample = linspace_subsample_frames(subsampled, self.config.max_frames)
             # Update indices and target_progress
             if target_progress and len(target_progress) == current_frame_count:

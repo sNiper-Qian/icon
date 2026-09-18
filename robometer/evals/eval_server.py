@@ -151,7 +151,16 @@ def forward_model(
     model: Any, batch_inputs: Dict[str, Any], sample_type: str = "progress"
 ) -> Tuple[ModelOutput, Dict[str, Any]]:
     """Forward pass that mirrors trainer logic (handles ReWiND vs RBM)."""
-    with torch.no_grad():
+    model_parameter = next(model.parameters())
+    amp_enabled = model_parameter.device.type == "cuda" and model_parameter.dtype in {
+        torch.float16,
+        torch.bfloat16,
+    }
+    with torch.no_grad(), torch.autocast(
+        device_type=model_parameter.device.type,
+        dtype=model_parameter.dtype,
+        enabled=amp_enabled,
+    ):
         if "rewind" in model.__class__.__name__.lower():
             model_output, extra = model(
                 video_embeddings=batch_inputs.get("video_embeddings"),
@@ -168,6 +177,7 @@ def forward_model(
                 image_grid_thw=batch_inputs.get("image_grid_thw", None),
                 video_grid_thw=batch_inputs.get("video_grid_thw", None),
                 second_per_grid_ts=batch_inputs.get("second_per_grid_ts", None),
+                context_frame_counts=batch_inputs.get("context_frame_counts", None),
                 sample_type=sample_type,
                 timing_raw=None,
             )
@@ -277,12 +287,22 @@ def process_batch_helper(
     batch_inputs = batch_collator(input_samples)
 
     # Move inputs to the correct GPU
+    try:
+        vision_dtype = next(model.model.visual.parameters()).dtype
+    except (AttributeError, StopIteration):
+        vision_dtype = next(model.parameters()).dtype
+
+    def move_input(key: str, value: Any) -> Any:
+        if not isinstance(value, torch.Tensor):
+            return value
+        if key in {"pixel_values", "pixel_values_videos"} and value.is_floating_point():
+            return value.to(device=device, dtype=vision_dtype)
+        return value.to(device)
+
     for key, value in batch_inputs["preference_inputs"].items():
-        if isinstance(value, torch.Tensor):
-            batch_inputs["preference_inputs"][key] = value.to(device)
+        batch_inputs["preference_inputs"][key] = move_input(key, value)
     for key, value in batch_inputs["progress_inputs"].items():
-        if isinstance(value, torch.Tensor):
-            batch_inputs["progress_inputs"][key] = value.to(device)
+        batch_inputs["progress_inputs"][key] = move_input(key, value)
     outputs_preference = None
     outputs_progress = None
     outputs_success = None

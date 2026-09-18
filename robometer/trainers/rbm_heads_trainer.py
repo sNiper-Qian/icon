@@ -2309,6 +2309,7 @@ class RBMHeadsTrainer(Trainer):
                     # Common parameters
                     "sample_type": sample_type,
                     "timing_raw": self.timing_raw,
+                    "context_frame_counts": inputs.get("context_frame_counts", None),
                 }
                 model_output, model_timing_raw = model(**model_kwargs)
                 logger.trace("forward_model: Model forward pass completed")

@@ -339,7 +339,10 @@ def train(cfg: ExperimentConfig):
 
     trainer.train(resume_from_checkpoint=resume_path)
     save_final_checkpoint(trainer, cfg.training.output_dir, step=trainer.state.global_step)
-    shutil.copy(os.path.join(output_dir, "config.yaml"), os.path.join(cfg.training.output_dir, "config.yaml"))
+    if is_rank_0():
+        shutil.copy(os.path.join(output_dir, "config.yaml"), os.path.join(cfg.training.output_dir, "config.yaml"))
+    if dist.is_initialized():
+        dist.barrier()
     rank_0_info(f"Training complete! Check {cfg.training.output_dir} for checkpoints and final model.")
 
 

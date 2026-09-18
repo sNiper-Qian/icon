@@ -1,7 +1,15 @@
 __pycache__/*
 .venv-robodopamine/*
+.venv
+.venv-ppu/
+.venv-ppu312/
+.venv-ppu-cu128-backup-20260918/
 outputs/*
 unsloth_compiled_cache/*
 venv_robodopamine.txt
 baseline_eval_output/*
+Robometer-4B/*
 *.py[cod]
+libero*/
+wandb/
+logs/

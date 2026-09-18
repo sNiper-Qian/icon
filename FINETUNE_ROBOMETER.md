@@ -96,6 +96,19 @@ The short name `robofac` is defined in `name_mapping.py` for `aliangdw_robofac_r
 
 **Tunable LoRA / training:** Override `training.learning_rate`, `training.warmup_ratio`, `training.weight_decay`, `training.gradient_accumulation_steps`, or `training.max_steps` as needed. Defaults above match `robometer/configs/config.yaml`. Multi-GPU: `uv run accelerate launch --config_file robometer/configs/distributed/fsdp.yaml train.py ...` (same overrides).
 
+### Context trajectory conditioning
+
+Enable the context-conditioned training mode with these overrides:
+
+```bash
+data.conditioning_mode=language_context \
+data.language_condition_dropout_prob=0.1 \
+data.context_condition_dropout_prob=0.1 \
+data.context_frames=16
+```
+
+For each sample, training selects a different trajectory with the exact same task from any loaded data source. It samples exactly `context_frames` evenly spaced context frames with a new random temporal offset; short trajectories repeat frames as needed. Language and context are dropped independently; if both dropout draws fire, one condition is restored. If no distinct same-task trajectory exists, the language instruction is always retained.
+
 ### Full fine-tuning (no PEFT)
 
 Load the same checkpoint but train the full model (no LoRA). Uses more memory; lower `per_device_train_batch_size` or gradient accumulation if needed.

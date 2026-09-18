@@ -6,6 +6,7 @@ Creates one unified cache for each dataset/subset split.
 """
 
 import datetime
+import glob
 import shutil
 import json
 import os
@@ -182,15 +183,25 @@ class DatasetPreprocessor:
             cache_key = f"{dataset_path}/{subset}"
             individual_cache_dir = os.path.join(self.config.cache_dir, cache_key.replace("/", "_").replace(":", "_"))
 
-            # Check if already processed
-            if os.path.exists(individual_cache_dir) and not self.config.force_reprocess:
+            # Only load caches that completed all save steps. A directory may exist after
+            # an interrupted run even though the dataset or index files were never saved.
+            if self._is_individual_cache_complete(individual_cache_dir) and not self.config.force_reprocess:
                 rank_0_print(f"    ✅ Cache already exists at {individual_cache_dir}, loading...")
                 self._load_individual_cache(individual_cache_dir, cache_key)
                 continue
 
             if os.path.exists(individual_cache_dir) and self.config.force_reprocess:
-                rank_0_print(f"    ❌ Force reprocessing enabled, deleting cache at {individual_cache_dir}")
+                rank_0_print(f"    ♻️  Force reprocessing enabled, deleting {individual_cache_dir}")
                 shutil.rmtree(individual_cache_dir)
+            elif os.path.exists(individual_cache_dir):
+                rank_0_print(f"    ♻️  Incomplete cache found; preserving extracted frames in {individual_cache_dir}")
+                dataset_cache_dir = os.path.join(individual_cache_dir, "processed_dataset")
+                if os.path.exists(dataset_cache_dir):
+                    shutil.rmtree(dataset_cache_dir)
+                for filename in ("index_mappings.json", "dataset_info.json"):
+                    artifact_path = os.path.join(individual_cache_dir, filename)
+                    if os.path.exists(artifact_path):
+                        os.remove(artifact_path)
 
             # Load and process individual dataset
             try:
@@ -604,6 +615,20 @@ class DatasetPreprocessor:
             if frames_src is None:
                 return idx, None, None, None, None, None
 
+            frames_filename = f"trajectory_{example['id']}.npz"
+            frames_filepath = os.path.join(frames_dir, frames_filename)
+
+            # An interrupted run may have finished extracting frames before saving
+            # processed_dataset and its index files. Reuse valid frame archives.
+            if not self.config.precompute_embeddings and os.path.isfile(frames_filepath):
+                try:
+                    with np.load(frames_filepath) as existing_frames:
+                        shape = tuple(int(value) for value in existing_frames["shape"])
+                    return idx, frames_filepath, shape, None, None, None
+                except Exception:
+                    # A write interrupted by a failed mount can leave a corrupt archive.
+                    os.remove(frames_filepath)
+
             # If the source is a path string, open with a lightweight reader
             try:
                 # Try decord first (fastest for video decoding)
@@ -629,8 +654,6 @@ class DatasetPreprocessor:
                 return idx, None, None, None, None, None
 
             # Save frames as npz file
-            frames_filename = f"trajectory_{example['id']}.npz"
-            frames_filepath = os.path.join(frames_dir, frames_filename)
             np.savez_compressed(
                 frames_filepath,
                 frames=frames_array,
@@ -824,6 +847,15 @@ class DatasetPreprocessor:
         # Log loaded cache
         rank_0_print(f"  📂 Loaded individual cache from {cache_dir}")
 
+    @staticmethod
+    def _is_individual_cache_complete(cache_dir: str) -> bool:
+        """Return whether every artifact written by _save_individual_cache exists."""
+        return (
+            os.path.isdir(os.path.join(cache_dir, "processed_dataset"))
+            and os.path.isfile(os.path.join(cache_dir, "index_mappings.json"))
+            and os.path.isfile(os.path.join(cache_dir, "dataset_info.json"))
+        )
+
     def get_combined_indices(self):
         """Get combined index mappings from all individual datasets."""
         if not self.dataset_indices:
@@ -869,9 +901,6 @@ class DatasetPreprocessor:
     def _load_dataset_from_path(self, dataset_path: str, subset: str):
         """Load dataset from path with proper video handling."""
         if "/" in dataset_path and not os.path.exists(dataset_path):
-            # Loading from HuggingFace Hub - handle video paths
-            rank_0_print(f"Loading dataset: {dataset_path}")
-
             dataset_root = os.environ.get("ROBOMETER_DATASET_PATH", "")
             if not dataset_root:
                 raise ValueError(
@@ -881,13 +910,21 @@ class DatasetPreprocessor:
                 )
 
             dataset_name = dataset_path.split("/")[-1]
+            local_dataset_dir = os.path.join(dataset_root, dataset_name)
+            local_subset_dir = os.path.join(local_dataset_dir, subset)
+            local_parquet_files = sorted(glob.glob(os.path.join(local_subset_dir, "*.parquet")))
 
             def patch_path(old_path):
-                root_dir = f"{dataset_root}/{dataset_name}"
-                return f"{root_dir}/{old_path}"  # e.g., "./videos/trajectory_0000.mp4"
+                if os.path.isabs(old_path):
+                    return old_path
+                return os.path.join(local_dataset_dir, old_path.removeprefix("./"))
 
-            # Load dataset
-            dataset = load_dataset(dataset_path, name=subset, split="train")
+            if local_parquet_files:
+                rank_0_print(f"Loading local dataset: {local_subset_dir}")
+                dataset = load_dataset("parquet", data_files=local_parquet_files, split="train")
+            else:
+                rank_0_print(f"Loading dataset from Hugging Face Hub: {dataset_path}/{subset}")
+                dataset = load_dataset(dataset_path, name=subset, split="train")
 
             # dataset = dataset.select(range(100))
 
@@ -915,7 +952,7 @@ class DatasetPreprocessor:
             cache_key = f"{dataset_path}/{subset}"
             individual_cache_dir = os.path.join(self.config.cache_dir, cache_key.replace("/", "_").replace(":", "_"))
 
-            if os.path.exists(individual_cache_dir):
+            if self._is_individual_cache_complete(individual_cache_dir):
                 cached_count += 1
                 # Try to load cache info to show details
                 info_file = os.path.join(individual_cache_dir, "dataset_info.json")
@@ -932,6 +969,8 @@ class DatasetPreprocessor:
                         rank_0_print(f"  ✅ {dataset_path}/{subset}: Cache exists but info file corrupted")
                 else:
                     rank_0_print(f"  ✅ {dataset_path}/{subset}: Cache exists (no info file)")
+            elif os.path.exists(individual_cache_dir):
+                rank_0_print(f"  ⚠️  {dataset_path}/{subset}: Incomplete cache; will rebuild")
             else:
                 rank_0_print(f"  ❌ {dataset_path}/{subset}: No cache found")
 

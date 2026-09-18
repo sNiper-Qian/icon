@@ -48,6 +48,7 @@ class ProgressSample(BaseModel):
     """Sample structure for progress evaluation."""
 
     trajectory: Trajectory
+    context_trajectory: Optional[Trajectory] = None
     sample_type: str = "progress"
     data_gen_strategy: Optional[str] = None
     resample_attempts: int = 1
@@ -59,6 +60,7 @@ class PreferenceSample(BaseModel):
     # Trajectories
     chosen_trajectory: Trajectory
     rejected_trajectory: Trajectory
+    context_trajectory: Optional[Trajectory] = None
 
     sample_type: str = "preference"
     data_gen_strategy: Optional[str] = None

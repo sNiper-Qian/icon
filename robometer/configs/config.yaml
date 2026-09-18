@@ -83,6 +83,12 @@ data:
   shuffle_progress_frames: false  # If True, shuffle progress frames (except the first frame) and labels during training
   traj_same_source_prob: 0.5  # Probability of sampling alternative task instruction from same data source
 
+  # Set to "language_context" to condition on a different trajectory with the same task.
+  conditioning_mode: "language"
+  language_condition_dropout_prob: 0.0
+  context_condition_dropout_prob: 0.0
+  context_frames: 8  # Always sample this many evenly spaced context frames with a random offset
+
   # Data generation settings
   sample_type_ratio: [1, 0, 0]  # Ratio of preference, progress (progress absorbed in preference if predict_pref_progress is true). 
   # do not change the sample type ratio from [1, 0, 0] unless you know what you are doing -- the default will train, with a single LLM forward pass, all 3 prediction heads.
@@ -150,7 +156,7 @@ custom_eval:
 training:  
   # Output and logging
   output_dir: "./logs"
-  overwrite_output_dir: false  # If true, overwrite output directory if it exists (works with accelerate/distributed training)
+  overwrite_output_dir: true  # If true, overwrite output directory if it exists (works with accelerate/distributed training)
   
   # Training parameters
   per_device_train_batch_size: 16
@@ -227,7 +233,7 @@ logging:
   save_processor: true
   log_to: [wandb]
   wandb_project: "robometer"
-  wandb_entity: jesbu1
+  wandb_entity: cheng_qian
   wandb_notes: "training Robometer"
   
   # SaveBestCallback configuration

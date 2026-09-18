@@ -59,6 +59,7 @@ dependencies = [
     "seaborn",
     "bitsandbytes",
     "torch==2.8.0",  # Required for Qwen models, xformers, and modern transformers. Use CUDA build on Linux via tool.uv.sources
+    "torchao==0.13.0",  # Compatible release for PyTorch 2.8
     "torchvision",
     "moviepy",
     "wandb[media]",

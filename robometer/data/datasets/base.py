@@ -15,6 +15,17 @@ from robometer.utils.logger import get_logger
 logger = get_logger()
 
 
+def flatten_dataset_paths(dataset_paths: Union[List[str], List[List[str]]]) -> List[str]:
+    """Flatten grouped dataset paths for loaders that concatenate all datasets."""
+    flattened = []
+    for item in dataset_paths:
+        if isinstance(item, list):
+            flattened.extend(item)
+        else:
+            flattened.append(item)
+    return flattened
+
+
 def resolve_dataset_keys(
     dataset_keys: Union[List[str], List[List[str]]], split: str
 ) -> Union[List[str], List[List[str]]]:
@@ -65,9 +76,9 @@ class BaseDataset(torch.utils.data.Dataset):
         self.is_evaluation = is_evaluation
 
         if is_evaluation and config.eval_datasets:
-            self.datasets = config.eval_datasets
+            self.datasets = flatten_dataset_paths(config.eval_datasets)
         else:
-            self.datasets = config.train_datasets
+            self.datasets = flatten_dataset_paths(config.train_datasets)
 
         # Load dataset-specific success cutoff map if available
         self.dataset_success_cutoff_map = {}

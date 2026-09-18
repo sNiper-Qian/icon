@@ -177,6 +177,28 @@ class DataConfig:
         },
     )
 
+    conditioning_mode: str = field(
+        default="language",
+        metadata={
+            "help": "Conditioning mode: 'language' for instruction-only training or 'language_context' "
+            "for language plus a same-task context trajectory."
+        },
+    )
+    language_condition_dropout_prob: float = field(
+        default=0.0,
+        metadata={"help": "Probability of dropping the language instruction in language_context mode."},
+    )
+    context_condition_dropout_prob: float = field(
+        default=0.0,
+        metadata={"help": "Probability of dropping the context trajectory in language_context mode."},
+    )
+    context_frames: int = field(
+        default=16,
+        metadata={
+            "help": "Number of frames sampled from each context trajectory using even spacing and a random offset."
+        },
+    )
+
     # Data generation parameters
     sample_type_ratio: List[float] = field(
         default_factory=lambda: [1, 1, 1], metadata={"help": "Ratio of pref and progress samples"}
@@ -263,6 +285,19 @@ class DataConfig:
         default=10,
         metadata={"help": "Number of discrete bins for progress when using discrete loss (synced from loss config)"},
     )
+
+    def __post_init__(self):
+        if self.conditioning_mode not in {"language", "language_context"}:
+            raise ValueError(
+                "conditioning_mode must be either 'language' or 'language_context', "
+                f"got {self.conditioning_mode!r}"
+            )
+        for name in ("language_condition_dropout_prob", "context_condition_dropout_prob"):
+            probability = getattr(self, name)
+            if not 0.0 <= probability <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {probability}")
+        if self.context_frames < 1:
+            raise ValueError(f"context_frames must be at least 1, got {self.context_frames}")
 
 
 @dataclass

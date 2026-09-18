@@ -418,6 +418,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         pixel_values,
         sample_type,
         timing_raw,
+        context_frame_counts=None,
         **kwargs,
     ):
         """Forward pass for SmolVLM model. Returns (ModelOutput, timing_raw)."""
@@ -449,7 +450,9 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         else:
             # Process frames normally
             with _timer("time/progress_logits", timing_raw=timing_raw):
-                progress_logits, success_logits = self._process_smolvlm_frames(hidden_state, input_ids, sample_type)
+                progress_logits, success_logits = self._process_smolvlm_frames(
+                    hidden_state, input_ids, sample_type, context_frame_counts
+                )
             output.progress_logits = progress_logits
             output.success_logits = success_logits
 
@@ -460,7 +463,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
 
         return output, timing_raw
 
-    def _process_smolvlm_frames(self, hidden_state, input_ids, sample_type):
+    def _process_smolvlm_frames(self, hidden_state, input_ids, sample_type, context_frame_counts=None):
         """Process SmolVLM frames and return progress/success logits."""
         B = input_ids.shape[0]
         progress_logits_A, progress_logits_B = [], []
@@ -468,6 +471,8 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
 
         for i in range(B):
             frame_embeddings = self._extract_hidden_states_from_token_pairs(hidden_state[i], input_ids[i])
+            context_count = int(context_frame_counts[i].item()) if context_frame_counts is not None else 0
+            frame_embeddings = frame_embeddings[context_count:]
             if frame_embeddings.shape[0] == 0:
                 raise ValueError(f"No frame embeddings extracted for sample {i}")
 
@@ -513,6 +518,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         sample_type,
         timing_raw,
         second_per_grid_ts=None,
+        context_frame_counts=None,
         **kwargs,
     ):
         """Forward pass for Qwen2.5/Qwen3 models. Returns (ModelOutput, timing_raw)."""
@@ -561,7 +567,6 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
             vision_end_token_id = self.processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
             split_token_id = self.processor.tokenizer.convert_tokens_to_ids("<|split_token|>")
 
-            tps = getattr(getattr(self.processor, "video_processor", None), "temporal_patch_size", 2)
             merge_size = getattr(getattr(self.processor, "video_processor", None), "merge_size", 14)
 
             if self.use_multi_image:
@@ -573,6 +578,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                     vision_end_token_id,
                     split_token_id,
                     timing_raw,
+                    context_frame_counts,
                 )
             else:
                 progress_logits, success_logits = self._process_video_frames(
@@ -582,9 +588,9 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                     sample_type,
                     vision_start_token_id,
                     split_token_id,
-                    tps,
                     merge_size,
                     timing_raw,
+                    context_frame_counts,
                 )
 
             output.progress_logits = progress_logits
@@ -608,6 +614,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         image_grids=None,
         image_token_pooling=None,
         image_num_crops=None,
+        context_frame_counts=None,
         **kwargs,
     ):
         """Forward pass for Molmo2 models (multi-image only). Returns (ModelOutput, timing_raw)."""
@@ -657,7 +664,14 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
             split_token_id = self.processor.tokenizer.convert_tokens_to_ids("<|split_token|>")
 
             progress_logits, success_logits = self._process_multi_image_frames(
-                hidden_state, input_ids, sample_type, vision_start_token_id, None, split_token_id, timing_raw
+                hidden_state,
+                input_ids,
+                sample_type,
+                vision_start_token_id,
+                None,
+                split_token_id,
+                timing_raw,
+                context_frame_counts,
             )
 
             output.progress_logits = progress_logits
@@ -679,6 +693,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         vision_end_token_id,
         split_token_id,
         timing_raw,
+        context_frame_counts=None,
     ):
         """Process frames in multi-image mode (shared by Qwen and Molmo)."""
         progress_logits_A = []
@@ -702,6 +717,8 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                 # Extract embeddings using _extract_hidden_states_from_token_pairs
                 # (handles both Qwen and Molmo token patterns)
                 frame_embeddings = self._extract_hidden_states_from_token_pairs(hidden_state[i], seq_ids)
+                context_count = int(context_frame_counts[i].item()) if context_frame_counts is not None else 0
+                frame_embeddings = frame_embeddings[context_count:]
 
                 if frame_embeddings.shape[0] == 0:
                     raise ValueError(f"No frame embeddings extracted for sample {i}")
@@ -715,7 +732,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                     if len(split_positions) == 0:
                         raise ValueError(f"split_token not found in sequence {i}")
                     split_pos = split_positions[0].item()
-                    traj_a_count = sum(1 for pos in vision_start_positions if pos.item() < split_pos)
+                    traj_a_count = sum(1 for pos in vision_start_positions if pos.item() < split_pos) - context_count
                     trajectory_A_frames = frame_embeddings[:traj_a_count]
                     trajectory_B_frames = frame_embeddings[traj_a_count:]
 
@@ -794,9 +811,9 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         sample_type,
         vision_start_token_id,
         split_token_id,
-        tps,
         merge_size,
         timing_raw,
+        context_frame_counts=None,
     ):
         """Process frames in video mode (Qwen only). Returns (progress_logits, success_logits)."""
         progress_logits_A = []
@@ -804,36 +821,49 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         success_logits_A = []
         success_logits_B = []
 
+        grid_offset = 0
         with _timer("time/progress_logits", timing_raw=timing_raw):
             for i, seq_ids in enumerate(input_ids):
                 vision_start_positions = (seq_ids == vision_start_token_id).nonzero(as_tuple=True)[0]
                 if len(vision_start_positions) == 0:
                     raise ValueError(f"vision_start_token not found in sequence {i}")
 
-                if video_grid_thw is None or i >= len(video_grid_thw):
+                if video_grid_thw is None:
                     raise ValueError(f"video_grid_thw required for video mode")
 
+                has_context = context_frame_counts is not None and int(context_frame_counts[i].item()) > 0
+                target_position_offset = 1 if has_context else 0
+
                 # Trajectory A
-                grid_idx_A = i if sample_type == "progress" else i * tps
+                grid_idx_A = grid_offset + target_position_offset
+                if grid_idx_A >= len(video_grid_thw):
+                    raise ValueError(f"video_grid_thw index {grid_idx_A} out of bounds")
                 progress_A, success_A = self._extract_progress_from_trajectory(
-                    hidden_state[i], vision_start_positions[0].item(), video_grid_thw[grid_idx_A], merge_size
+                    hidden_state[i],
+                    vision_start_positions[target_position_offset].item(),
+                    video_grid_thw[grid_idx_A],
+                    merge_size,
                 )
                 progress_logits_A.append(progress_A)
                 success_logits_A.append(success_A)
 
                 # Trajectory B (if not progress sample)
                 if sample_type != "progress":
-                    grid_idx_B = i * tps + 1
+                    grid_idx_B = grid_idx_A + 1
                     if grid_idx_B >= len(video_grid_thw):
                         raise ValueError(f"video_grid_thw index {grid_idx_B} out of bounds")
                     progress_B, success_B = self._extract_progress_from_trajectory(
-                        hidden_state[i], vision_start_positions[1].item(), video_grid_thw[grid_idx_B], merge_size
+                        hidden_state[i],
+                        vision_start_positions[target_position_offset + 1].item(),
+                        video_grid_thw[grid_idx_B],
+                        merge_size,
                     )
                     progress_logits_B.append(progress_B)
                     success_logits_B.append(success_B)
                 else:
                     progress_logits_B.append(None)
                     success_logits_B.append(None)
+                grid_offset += len(vision_start_positions)
 
         progress_logits = {
             "A": torch.stack(progress_logits_A) if progress_logits_A else None,
@@ -934,6 +964,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         sample_type=None,  # "preference", "progress"
         second_per_grid_ts=None,
         timing_raw=None,
+        context_frame_counts=None,
         # Molmo2-specific parameters
         image_grids=None,
         image_token_pooling=None,
@@ -964,6 +995,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                 pixel_values=pixel_values,
                 sample_type=sample_type,
                 timing_raw=timing_raw,
+                context_frame_counts=context_frame_counts,
                 **kwargs,
             )
         elif "Molmo" in self.base_model_id:
@@ -977,6 +1009,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                 image_grids=image_grids,
                 image_token_pooling=image_token_pooling,
                 image_num_crops=image_num_crops,
+                context_frame_counts=context_frame_counts,
                 **kwargs,
             )
         else:
@@ -991,5 +1024,6 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                 sample_type=sample_type,
                 timing_raw=timing_raw,
                 second_per_grid_ts=second_per_grid_ts,
+                context_frame_counts=context_frame_counts,
                 **kwargs,
             )
