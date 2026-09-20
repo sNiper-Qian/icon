@@ -1,0 +1,14 @@
+# @package _global_
+
+defaults:
+  - qwen_vision_t5_causal
+  - _self_
+
+# Qwen remains the tokenizer/chat-template provider only. No Qwen weights are
+# loaded in this mode; frames are encoded by DINOv3 ViT-S/16+.
+model:
+  qwen_vision_t5:
+    vision_encoder_type: dinov3
+    vision_model_id: facebook/dinov3-vits16plus-pretrain-lvd1689m
+    vision_output_dim: 384
+

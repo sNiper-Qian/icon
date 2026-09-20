@@ -13,6 +13,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
 from peft import LoraConfig, get_peft_model, PeftModel
+from huggingface_hub import snapshot_download
 from transformers import (
     AutoImageProcessor,
     AutoModel,
@@ -42,7 +43,12 @@ from robometer.configs.experiment_configs import (
     PEFTConfig,
     TrainingConfig,
 )
-from robometer.data.collators import BaseCollator, ReWiNDBatchCollator, RBMBatchCollator
+from robometer.data.collators import (
+    BaseCollator,
+    QwenVisionT5BatchCollator,
+    ReWiNDBatchCollator,
+    RBMBatchCollator,
+)
 from robometer.data.datasets import (
     RBMDataset,
     StrategyFirstDataset,
@@ -50,7 +56,8 @@ from robometer.data.datasets import (
     RepeatedDataset,
 )
 from robometer.data.datasets.custom_eval import CustomEvalDataset
-from robometer.models import RBM, ReWiNDTransformer
+from robometer.models import RBM, QwenVisionT5CausalConfig, QwenVisionT5CausalRBM, ReWiNDTransformer
+from robometer.models.qwen_vision_t5_causal import load_dinov3_vision_encoder, load_qwen3_vision_encoder
 from robometer.utils.logger import get_logger
 
 logger = get_logger()
@@ -821,6 +828,116 @@ def _verify_checkpoint_loading(cfg: ModelConfig, model: Any, before_weights: dic
         )
 
 
+def _add_rbm_special_tokens_without_language_resize(processor: AutoProcessor) -> None:
+    """Add boundary tokens needed by the collator without constructing a Qwen language model."""
+    special_tokens = [
+        "<|split_token|>",
+        "<|reward_token|>",
+        "<|pref_token|>",
+        "<|sim_token|>",
+        "<|prog_token|>",
+    ]
+    for token in special_tokens:
+        if token not in processor.tokenizer.get_vocab():
+            processor.tokenizer.add_special_tokens({"additional_special_tokens": [token]})
+
+
+def _setup_qwen_vision_t5_causal(
+    cfg: ModelConfig,
+    hf_model_id: str,
+    torch_dtype: torch.dtype,
+    attn_implementation: str,
+):
+    """Construct the opt-in lightweight model without loading Qwen's language backbone."""
+    if cfg.use_peft:
+        raise ValueError(
+            "model.use_peft is not supported for qwen_vision_t5_causal. "
+            "The selected vision encoder is frozen directly and the fusion transformer is trained in full."
+        )
+    if not cfg.use_multi_image:
+        raise ValueError("qwen_vision_t5_causal requires model.use_multi_image=true")
+    fusion_config = cfg.qwen_vision_t5
+    if isinstance(fusion_config, dict):
+        fusion_config.setdefault("vision_model_id", cfg.base_model_id)
+        fusion_config = QwenVisionT5CausalConfig(**fusion_config)
+    if fusion_config is None:
+        raise ValueError("model.qwen_vision_t5 must be configured for qwen_vision_t5_causal")
+    if not fusion_config.text_embedding_cache:
+        raise ValueError(
+            "model.qwen_vision_t5.text_embedding_cache is required. "
+            "Run scripts/precompute_t5_text_embeddings.py first."
+        )
+
+    processor = _setup_processor_and_tokenizer(cfg)
+    _add_rbm_special_tokens_without_language_resize(processor)
+    tokenizer = processor.tokenizer
+
+    vision_image_processor = None
+    if fusion_config.vision_encoder_type == "dinov3":
+        vision_encoder, vision_config = load_dinov3_vision_encoder(
+            fusion_config.vision_model_id,
+            torch_dtype=torch_dtype,
+            attn_implementation=attn_implementation,
+        )
+        vision_image_processor = AutoImageProcessor.from_pretrained(fusion_config.vision_model_id)
+        fusion_config.vision_output_dim = int(vision_config.hidden_size)
+    else:
+        vision_source = Path(fusion_config.vision_model_id)
+        if not vision_source.is_dir():
+            vision_source = Path(
+                snapshot_download(
+                    repo_id=fusion_config.vision_model_id,
+                    allow_patterns=[
+                        "config.json",
+                        "model.safetensors",
+                        "model.safetensors.index.json",
+                        "model-*.safetensors",
+                    ],
+                )
+            )
+        vision_encoder, vision_config = load_qwen3_vision_encoder(
+            vision_source,
+            torch_dtype=torch_dtype,
+            attn_implementation=attn_implementation,
+        )
+        fusion_config.vision_output_dim = int(vision_config.out_hidden_size)
+
+    # The collator is created later, after setup_model_and_processor returns.
+    processor._robometer_vision_image_processor = vision_image_processor
+
+    checkpoint_path = resolve_checkpoint_path(hf_model_id) if hf_model_id else None
+    init_kwargs = {
+        "processor": processor,
+        "tokenizer": tokenizer,
+        "vision_encoder": vision_encoder,
+        "model_config": cfg,
+    }
+    if checkpoint_path:
+        model = QwenVisionT5CausalRBM.from_pretrained(checkpoint_path, **init_kwargs)
+    else:
+        model = QwenVisionT5CausalRBM(config=fusion_config, **init_kwargs)
+
+    for name, parameter in model.named_parameters():
+        if name.startswith("vision_encoder."):
+            parameter.requires_grad = cfg.train_vision_encoder
+        elif "progress_head" in name:
+            parameter.requires_grad = cfg.train_progress_head
+        elif "preference_head" in name:
+            parameter.requires_grad = cfg.train_preference_head
+        elif "success_head" in name:
+            parameter.requires_grad = cfg.train_success_head
+        else:
+            parameter.requires_grad = True
+
+    trainable_params = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+    all_params = sum(parameter.numel() for parameter in model.parameters())
+    logger.info(
+        f"{fusion_config.vision_encoder_type} vision/T5 causal model: trainable params: {trainable_params:,} || "
+        f"all params: {all_params:,} || trainable%: {100 * trainable_params / all_params:.4f}"
+    )
+    return tokenizer, processor, model
+
+
 def setup_model_and_processor(
     cfg: ModelConfig, hf_model_id: str = "", peft_config: PEFTConfig = None
 ) -> tuple[AutoProcessor, RBM]:
@@ -871,6 +988,14 @@ def setup_model_and_processor(
         extra_kwargs = {"attn_implementation": "flash_attention_2"}
     else:
         extra_kwargs = {"attn_implementation": "sdpa"}
+
+    if cfg.model_type == "qwen_vision_t5_causal":
+        return _setup_qwen_vision_t5_causal(
+            cfg,
+            hf_model_id,
+            torch_dtype,
+            extra_kwargs["attn_implementation"] if torch.cuda.is_available() else "sdpa",
+        )
 
     # Determine if we're loading from a checkpoint and inspect any PEFT artifacts/weights.
     loading_from_checkpoint = bool(hf_model_id)
@@ -1418,7 +1543,24 @@ def setup_batch_collator(
             "Please set data.use_multi_image=True to use Molmo2 with multi-image input."
         )
 
-    if "Qwen" in cfg.model.base_model_id or "SmolVLM" in cfg.model.base_model_id or "Molmo" in cfg.model.base_model_id:
+    if cfg.model.model_type == "qwen_vision_t5_causal":
+        fusion_config = cfg.model.qwen_vision_t5
+        if isinstance(fusion_config, dict):
+            fusion_config.setdefault("vision_model_id", cfg.model.base_model_id)
+            fusion_config = QwenVisionT5CausalConfig(**fusion_config)
+        if fusion_config is None or not fusion_config.text_embedding_cache:
+            raise ValueError("model.qwen_vision_t5.text_embedding_cache must point to a precomputed cache")
+        batch_collator = QwenVisionT5BatchCollator(
+            **collator_kwargs,
+            text_embedding_cache=fusion_config.text_embedding_cache,
+            text_encoder_id=fusion_config.text_encoder_id,
+            text_encoder_revision=fusion_config.text_encoder_revision,
+            text_max_length=fusion_config.text_max_length,
+            text_hidden_size=fusion_config.text_hidden_size,
+            vision_encoder_type=fusion_config.vision_encoder_type,
+            vision_image_processor=getattr(processor, "_robometer_vision_image_processor", None),
+        )
+    elif "Qwen" in cfg.model.base_model_id or "SmolVLM" in cfg.model.base_model_id or "Molmo" in cfg.model.base_model_id:
         batch_collator = RBMBatchCollator(**collator_kwargs)
     # elif "rewind_transformer" in cfg.model.base_model_id:
     elif "rewind" in cfg.model.base_model_id:

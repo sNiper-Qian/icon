@@ -1,0 +1,42 @@
+# @package _global_
+
+defaults:
+  - config
+  - _self_
+
+trainer_cls: rbm_heads
+
+model:
+  model_type: qwen_vision_t5_causal
+  base_model_id: Qwen/Qwen3-VL-4B-Instruct
+  use_unsloth: false
+  use_peft: false
+  train_vision_encoder: false
+  train_language_model: false
+  train_progress_head: true
+  train_preference_head: true
+  train_success_head: true
+  qwen_vision_t5:
+    vision_model_id: ${model.base_model_id}
+    text_encoder_id: google-t5/t5-base
+    text_encoder_revision: null
+    text_embedding_cache: null
+    text_max_length: 128
+    text_hidden_size: 768
+    vision_output_dim: 2560
+    hidden_size: 1024
+    num_hidden_layers: 6
+    num_attention_heads: 16
+    intermediate_size: 4096
+    dropout: 0.1
+    rms_norm_eps: 1.0e-6
+    rope_theta: 10000.0
+
+data:
+  use_multi_image: true
+  use_per_frame_progress_token: true
+
+training:
+  gradient_checkpointing: false
+  learning_rate: 1.0e-4
+

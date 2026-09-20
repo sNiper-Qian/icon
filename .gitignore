@@ -13,3 +13,4 @@ Robometer-4B/*
 libero*/
 wandb/
 logs/
+.hf-cache/hub/

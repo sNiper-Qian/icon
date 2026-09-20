@@ -157,6 +157,37 @@ uv run accelerate launch --config_file robometer/configs/distributed/fsdp.yaml t
   custom_eval.policy_ranking=[libero_pi0]
 ```
 
+### Train the DINOv3 + cached-T5 causal model on LIBERO
+
+This model keeps the DINOv3 ViT-S/16+ patch tokens, uses precomputed T5-base task-token embeddings, and trains the lightweight causal fusion transformer and reward heads. Use DDP rather than the Qwen-specific FSDP configuration. The command assumes the T5 cache has already been generated and DINOv3 has been downloaded to `models/dinov3-vits16plus`; omit the `vision_model_id` override to download it from Hugging Face automatically.
+
+```bash
+export ROBOMETER_PROCESSED_DATASETS_PATH="${PWD}/libero_processed_datasets"
+export HF_HOME="${PWD}/.hf-cache"
+export HF_ENDPOINT=https://hf-mirror.com
+
+accelerate launch \
+  --config_file robometer/configs/distributed/ddp.yaml \
+  --num_processes=2 \
+  train.py \
+  --config-name dinov3_vision_t5_causal \
+  model.qwen_vision_t5.vision_model_id="${PWD}/models/dinov3-vits16plus" \
+  model.qwen_vision_t5.text_embedding_cache="${PWD}/libero_processed_datasets/t5-base-task-embeddings.safetensors" \
+  'data.train_datasets=[libero_pi0]' \
+  'data.eval_datasets=[libero_pi0]' \
+  data.max_frames=8 \
+  training.exp_name=libero_dinov3_t5_causal \
+  training.max_steps=5000 \
+  training.per_device_train_batch_size=2 \
+  training.gradient_accumulation_steps=8 \
+  training.gradient_checkpointing=true \
+  'custom_eval.eval_types=[reward_alignment,policy_ranking]' \
+  'custom_eval.reward_alignment=[libero_pi0]' \
+  'custom_eval.policy_ranking=[libero_pi0]'
+```
+
+With two processes, batch size 2, and eight accumulation steps, the effective global batch size is 32. Increase the per-device batch size after checking accelerator memory. The DINOv3 checkpoint is gated, so accept its license and run `HF_HOME="${PWD}/.hf-cache" hf auth login` before automatic download.
+
 See `robometer/configs/experiment_configs.py` for more config options.
 
 ---

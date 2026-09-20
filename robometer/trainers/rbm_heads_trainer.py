@@ -165,7 +165,11 @@ class RBMHeadsTrainer(Trainer):
 
         # Get the model
         model = self.model
-        if not hasattr(model, "model") or not hasattr(model.model, "visual"):
+        if hasattr(model, "vision_encoder"):
+            visual_encoder = model.vision_encoder
+        elif hasattr(model, "model") and hasattr(model.model, "visual"):
+            visual_encoder = model.model.visual
+        else:
             logger.warning(
                 "vision_encoder_lr is set but model doesn't have visual encoder. "
                 "Using default optimizer without parameter groups."
@@ -173,15 +177,17 @@ class RBMHeadsTrainer(Trainer):
             return super().create_optimizer()
 
         # Get vision encoder blocks
-        visual_encoder = model.model.visual
-        if not hasattr(visual_encoder, "blocks"):
+        blocks = getattr(visual_encoder, "blocks", None)
+        if blocks is None:
+            # Transformers DINOv3 calls its encoder stack `layer`.
+            blocks = getattr(visual_encoder, "layer", None)
+        if blocks is None:
             logger.warning(
-                "vision_encoder_lr is set but visual encoder doesn't have blocks. "
+                "vision_encoder_lr is set but visual encoder doesn't expose blocks/layer. "
                 "Using default optimizer without parameter groups."
             )
             return super().create_optimizer()
 
-        blocks = visual_encoder.blocks
         total_blocks = len(blocks)
 
         if vision_encoder_num_layers > total_blocks:
@@ -191,7 +197,13 @@ class RBMHeadsTrainer(Trainer):
             )
             vision_encoder_num_layers = total_blocks
 
-        # Identify parameters for last N layers
+        # Identify parameters for last N layers by identity, independent of the
+        # backbone's parameter naming convention.
+        selected_vision_param_ids = {
+            id(parameter)
+            for block in blocks[total_blocks - vision_encoder_num_layers :]
+            for parameter in block.parameters()
+        }
         vision_encoder_params = []
         other_params = []
 
@@ -200,24 +212,7 @@ class RBMHeadsTrainer(Trainer):
             if not param.requires_grad:
                 continue
 
-            # Check if this parameter belongs to the last N vision encoder blocks
-            is_vision_encoder_param = False
-            if "visual.blocks" in name:
-                # Extract block index from parameter name
-                # Format: model.visual.blocks.{idx}.{rest}
-                try:
-                    parts = name.split("visual.blocks.")
-                    if len(parts) > 1:
-                        block_part = parts[1].split(".")[0]
-                        block_idx = int(block_part)
-                        # Check if this is one of the last N blocks
-                        if block_idx >= (total_blocks - vision_encoder_num_layers):
-                            is_vision_encoder_param = True
-                except (ValueError, IndexError):
-                    # If we can't parse the block index, skip this parameter
-                    pass
-
-            if is_vision_encoder_param:
+            if id(param) in selected_vision_param_ids:
                 vision_encoder_params.append(param)
             else:
                 other_params.append(param)
@@ -2311,6 +2306,12 @@ class RBMHeadsTrainer(Trainer):
                     "timing_raw": self.timing_raw,
                     "context_frame_counts": inputs.get("context_frame_counts", None),
                 }
+                if self.config.model.model_type == "qwen_vision_t5_causal":
+                    model_kwargs.update({
+                        "text_embeddings": inputs.get("text_embeddings"),
+                        "text_attention_mask": inputs.get("text_attention_mask"),
+                        "language_condition_used": inputs.get("language_condition_used"),
+                    })
                 model_output, model_timing_raw = model(**model_kwargs)
                 logger.trace("forward_model: Model forward pass completed")
 

@@ -152,13 +152,15 @@ def forward_model(
 ) -> Tuple[ModelOutput, Dict[str, Any]]:
     """Forward pass that mirrors trainer logic (handles ReWiND vs RBM)."""
     model_parameter = next(model.parameters())
-    amp_enabled = model_parameter.device.type == "cuda" and model_parameter.dtype in {
+    vision_encoder = getattr(model, "vision_encoder", None)
+    amp_parameter = next(vision_encoder.parameters()) if vision_encoder is not None else model_parameter
+    amp_enabled = model_parameter.device.type == "cuda" and amp_parameter.dtype in {
         torch.float16,
         torch.bfloat16,
     }
     with torch.no_grad(), torch.autocast(
         device_type=model_parameter.device.type,
-        dtype=model_parameter.dtype,
+        dtype=amp_parameter.dtype,
         enabled=amp_enabled,
     ):
         if "rewind" in model.__class__.__name__.lower():
@@ -178,6 +180,9 @@ def forward_model(
                 video_grid_thw=batch_inputs.get("video_grid_thw", None),
                 second_per_grid_ts=batch_inputs.get("second_per_grid_ts", None),
                 context_frame_counts=batch_inputs.get("context_frame_counts", None),
+                text_embeddings=batch_inputs.get("text_embeddings", None),
+                text_attention_mask=batch_inputs.get("text_attention_mask", None),
+                language_condition_used=batch_inputs.get("language_condition_used", None),
                 sample_type=sample_type,
                 timing_raw=None,
             )

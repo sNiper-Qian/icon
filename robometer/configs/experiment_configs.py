@@ -86,6 +86,10 @@ class ModelConfig(PretrainedConfig):
     # rewind sub-config
     rewind: Optional[Dict[str, Any]] = field(default=None)
 
+    # Qwen vision encoder + cached T5 language + causal fusion transformer.
+    # Kept optional so the original RBM configuration and construction path are unchanged.
+    qwen_vision_t5: Optional[Dict[str, Any]] = field(default=None)
+
     def __post_init__(self):
         from robometer.models.rewind_transformer import ReWINDTransformerConfig
 

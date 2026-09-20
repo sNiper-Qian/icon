@@ -130,6 +130,34 @@ def compute_success_labels(
     return success_labels
 
 
+def _resolve_processed_artifact_path(filepath: str) -> str:
+    """Relocate a cached artifact path under the configured processed-data root.
+
+    Preprocessed datasets may contain absolute paths from the machine that built
+    the cache. If that path no longer exists, try progressively shorter suffixes
+    below ROBOMETER_PROCESSED_DATASETS_PATH. This also handles relative paths
+    that already include the processed-data directory name.
+    """
+    if os.path.exists(filepath):
+        return filepath
+
+    processed_root = os.environ.get("ROBOMETER_PROCESSED_DATASETS_PATH", "")
+    if not processed_root:
+        return filepath
+
+    processed_root = os.path.abspath(os.path.expanduser(processed_root))
+    path_parts = os.path.normpath(filepath).split(os.sep)
+    for start in range(len(path_parts)):
+        suffix = path_parts[start:]
+        if not suffix or not suffix[0]:
+            continue
+        candidate = os.path.join(processed_root, *suffix)
+        if os.path.exists(candidate):
+            return candidate
+
+    return filepath
+
+
 def load_frames_from_npz(npz_filepath: str) -> np.ndarray:
     """Load frames on-demand from npz file.
 
@@ -142,13 +170,7 @@ def load_frames_from_npz(npz_filepath: str) -> np.ndarray:
     if not npz_filepath:
         raise ValueError("npz_filepath is None or empty")
 
-    # If path is relative, prepend ROBOMETER_PROCESSED_DATASETS_PATH
-    if not os.path.isabs(npz_filepath):
-        processed_root = os.environ.get("ROBOMETER_PROCESSED_DATASETS_PATH", "")
-        # Normalize: strip processed_datasets when env points to repo root
-        processed_root = processed_root.replace("processed_datasets", "")
-        if processed_root:
-            npz_filepath = os.path.join(processed_root, npz_filepath)
+    npz_filepath = _resolve_processed_artifact_path(npz_filepath)
 
     if not os.path.exists(npz_filepath):
         raise ValueError(f"NPZ file not found: {npz_filepath}")
@@ -177,14 +199,7 @@ def load_embeddings_from_path(embeddings_path: str) -> torch.Tensor:
         ipdb.set_trace()
         raise ValueError(f"embeddings_path: {embeddings_path} is None or empty")
 
-    # If path is relative, prepend ROBOMETER_PROCESSED_DATASETS_PATH
-    if not os.path.isabs(embeddings_path):
-        processed_root = os.environ.get("ROBOMETER_PROCESSED_DATASETS_PATH", "")
-        # Normalize: strip processed_datasets when env points to repo root
-        processed_root = processed_root.replace("processed_datasets/", "")
-        processed_root = processed_root.replace("processed_datasets", "")
-        if processed_root:
-            embeddings_path = os.path.join(processed_root, embeddings_path)
+    embeddings_path = _resolve_processed_artifact_path(embeddings_path)
 
     with open(embeddings_path, "rb") as f:
         embeddings_data = torch.load(f, map_location="cpu")
