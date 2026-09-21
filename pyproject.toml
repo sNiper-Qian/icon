@@ -143,9 +143,11 @@ conflicts = [
         { extra = "vlac" },
     ],
 ]
-# This section could be used for advanced features like overriding dependencies
-# from your environment if needed, similar to the 'openpi' example.
-#override-dependencies = ["av<16.0.0"]
+# CUDA 12.8's NVRTC cannot compile for the B300's sm_103 architecture. Keep
+# PyTorch on its cu128 build, but use the ABI-compatible CUDA 12.9 NVRTC.
+override-dependencies = [
+    "nvidia-cuda-nvrtc-cu12==12.9.86 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
 # Ensure flash-attn builds against the same Torch that's in your env
 [tool.uv.extra-build-dependencies]

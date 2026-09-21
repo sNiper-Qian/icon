@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export ROBOMETER_PROCESSED_DATASETS_PATH=libero_processed_datasets
-CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
+export ROBOMETER_PROCESSED_DATASETS_PATH="${PWD}/libero_processed_datasets"
+CUDA_VISIBLE_DEVICES=0 accelerate launch \
     --config_file robometer/configs/distributed/ddp.yaml \
-    --num_processes 2 \
+    --num_processes 1 \
     train.py \
     trainer_cls=rbm_heads \
-    model.base_model_id=/mnt/cpfs/shared/models/base/Qwen3-VL-4B-Instruct \
+    model.base_model_id=Qwen/Qwen3-VL-4B-Instruct \
     model.use_peft=true \
     model.use_unsloth=true \
     model.train_language_model=true \
@@ -34,8 +34,8 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
     loss.progress_loss_type=discrete \
     loss.progress_discrete_bins=32 \
     training.predict_pref_progress=true \
-    training.per_device_train_batch_size=64 \
-    training.per_device_eval_batch_size=64 \
+    training.per_device_train_batch_size=128 \
+    training.per_device_eval_batch_size=128 \
     training.gradient_accumulation_steps=1 \
     training.gradient_checkpointing=true \
     training.learning_rate=2.5e-5 \
@@ -46,7 +46,7 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
     training.custom_eval_steps=100 \
     training.save_strategy=no \
     training.save_steps=200 \
-    training.overwrite_output_dir=false \
+    training.overwrite_output_dir=true \
     training.exp_name=libero_context_strategy_first \
     'custom_eval.eval_types=[reward_alignment,policy_ranking]' \
     'custom_eval.reward_alignment=[libero_pi0]' \
