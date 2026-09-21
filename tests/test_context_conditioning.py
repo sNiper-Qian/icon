@@ -8,8 +8,10 @@ import torch
 
 from robometer.configs.experiment_configs import DataConfig
 from robometer.data.collators.rbm_heads import RBMBatchCollator
-from robometer.data.dataset_types import PreferenceSample, Trajectory
+from robometer.data.dataset_types import PreferenceSample, ProgressSample, Trajectory
+from robometer.data.datasets.custom_eval import CustomEvalDataset
 from robometer.data.datasets.rbm_data import RBMDataset, _tuple_random_state, random_offset_subsample_indices
+from robometer.data.datasets.strategy_first_dataset import StrategyFirstDataset
 from robometer.models.rbm import RBM
 
 
@@ -48,6 +50,15 @@ class _TrajectoryLoader:
         )
 
 
+class _EvalSampler(_TrajectoryLoader):
+    def __init__(self, sample):
+        super().__init__()
+        self.sample = sample
+
+    def __getitem__(self, _index):
+        return self.sample
+
+
 def _trajectory(trajectory_id, task="pick cup"):
     frames = np.zeros((2, 2, 2, 3), dtype=np.uint8)
     return Trajectory(
@@ -60,8 +71,8 @@ def _trajectory(trajectory_id, task="pick cup"):
     )
 
 
-def _bare_context_dataset(items, task_indices, context_frames=4):
-    dataset = RBMDataset.__new__(RBMDataset)
+def _bare_context_dataset(items, task_indices, context_frames=4, dataset_class=RBMDataset):
+    dataset = dataset_class.__new__(dataset_class)
     dataset.dataset = _Dataset(items)
     dataset._combined_indices = {
         "task_indices": task_indices,
@@ -97,7 +108,74 @@ def test_context_random_state_survives_json_round_trip():
     assert restored_rng.random() == rng.random()
 
 
-def test_context_excludes_both_preference_trajectories_and_can_cross_sources():
+def test_strategy_first_context_random_state_survives_checkpoint_round_trip():
+    dataset = StrategyFirstDataset.__new__(StrategyFirstDataset)
+    dataset._local_random = random.Random(1)
+    dataset._context_random = random.Random(2)
+    dataset.pref_sampler = SimpleNamespace(_local_random=random.Random(3))
+    dataset.progress_sampler = None
+
+    state = json.loads(json.dumps(dataset.get_random_state()))
+    expected = (
+        dataset._local_random.random(),
+        dataset._context_random.random(),
+        dataset.pref_sampler._local_random.random(),
+    )
+
+    dataset.set_random_state(state)
+
+    assert (
+        dataset._local_random.random(),
+        dataset._context_random.random(),
+        dataset.pref_sampler._local_random.random(),
+    ) == expected
+
+
+@pytest.mark.parametrize("dataset_class", [RBMDataset, StrategyFirstDataset, CustomEvalDataset])
+def test_language_conditioning_does_not_attach_or_replace_sample(dataset_class):
+    dataset = dataset_class.__new__(dataset_class)
+    dataset.config = SimpleNamespace(conditioning_mode="language")
+    sample = object()
+
+    def fail_if_called(self, _sample):
+        raise AssertionError("language conditioning must not attempt to attach context")
+
+    dataset._attach_context_trajectory = MethodType(fail_if_called, dataset)
+
+    assert dataset._maybe_attach_context_trajectory(sample) is sample
+
+
+def test_custom_eval_dataset_attaches_context_for_context_conditioning():
+    items = [
+        {"id": "target", "task": "pick cup", "data_source": "source-a", "quality_label": "successful"},
+        {
+            "id": "context",
+            "task": "pick cup",
+            "data_source": "source-b",
+            "quality_label": "successful",
+            "frames": np.zeros((8, 2, 2, 3), dtype=np.uint8),
+            "frames_shape": (8, 2, 2, 3),
+        },
+    ]
+    dataset = CustomEvalDataset.__new__(CustomEvalDataset)
+    dataset.dataset = _Dataset(items)
+    dataset._combined_indices = {
+        "task_indices": {"pick cup": [0, 1]},
+        "quality_indices": {"successful": [0, 1]},
+    }
+    dataset._cached_ids = ["target", "context"]
+    dataset._context_random = random.Random(7)
+    dataset.config = SimpleNamespace(conditioning_mode="language_context", context_frames=4)
+    dataset.sampler = _EvalSampler(ProgressSample(trajectory=_trajectory("target")))
+
+    result = dataset[0]
+
+    assert result.context_trajectory.id == "context"
+    assert result.context_trajectory.frames_shape[0] == 4
+
+
+@pytest.mark.parametrize("dataset_class", [RBMDataset, StrategyFirstDataset])
+def test_context_excludes_both_preference_trajectories_and_can_cross_sources(dataset_class):
     items = [
         {"id": "chosen", "task": "pick cup", "data_source": "source-a", "quality_label": "successful"},
         {"id": "rejected", "task": "pick cup", "data_source": "source-a", "quality_label": "failure"},
@@ -118,7 +196,7 @@ def test_context_excludes_both_preference_trajectories_and_can_cross_sources():
             "frames_shape": (10, 2, 2, 3),
         },
     ]
-    dataset = _bare_context_dataset(items, {"pick cup": [0, 1, 2, 3]})
+    dataset = _bare_context_dataset(items, {"pick cup": [0, 1, 2, 3]}, dataset_class=dataset_class)
     sample = PreferenceSample(chosen_trajectory=_trajectory("chosen"), rejected_trajectory=_trajectory("rejected"))
 
     result = dataset._attach_context_trajectory(sample)
@@ -175,6 +253,17 @@ def test_condition_dropout_never_drops_both(monkeypatch):
     assert (use_language, use_context) == (True, False)
 
 
+def test_context_only_conditioning_is_preserved_during_inference():
+    collator = RBMBatchCollator.__new__(RBMBatchCollator)
+    collator.conditioning_mode = "language_context"
+    collator.language_condition_dropout_prob = 1.0
+    collator.context_condition_dropout_prob = 0.0
+    collator.inference = True
+
+    assert collator._select_conditions(has_context=True) == (False, True)
+    assert collator._select_conditions(has_context=False) == (True, False)
+
+
 def test_language_mode_ignores_context_and_preserves_original_prompts():
     collator = RBMBatchCollator.__new__(RBMBatchCollator)
     collator.conditioning_mode = "language"
@@ -192,6 +281,8 @@ def test_language_mode_ignores_context_and_preserves_original_prompts():
         "Given these two trajectories for the task 'pick cup', evaluate which one makes more progress towards the "
         "task. Return A for the first trajectory and B for the second trajectory."
     )
+    collator.inference = True
+    assert collator._select_conditions(has_context=True) == (True, False)
 
 
 def test_context_images_do_not_create_progress_targets():

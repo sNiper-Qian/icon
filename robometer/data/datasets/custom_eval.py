@@ -64,4 +64,4 @@ class CustomEvalDataset(BaseDataset):
         return len(self.sampler)
 
     def __getitem__(self, idx):
-        return self.sampler[idx]
+        return self._maybe_attach_context_trajectory(self.sampler[idx])

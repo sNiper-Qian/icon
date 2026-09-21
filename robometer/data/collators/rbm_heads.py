@@ -188,7 +188,13 @@ class RBMBatchCollator(BaseCollator):
         if self.conditioning_mode != "language_context" or not has_context:
             return True, False
         if self.inference:
-            return True, True
+            # Keep deterministic inference aligned with explicit modality dropout.
+            # Intermediate dropout probabilities still enable both conditions.
+            use_language = self.language_condition_dropout_prob < 1.0
+            use_context = self.context_condition_dropout_prob < 1.0
+            if not use_language and not use_context:
+                return True, False
+            return use_language, use_context
 
         use_language = np.random.random() >= self.language_condition_dropout_prob
         use_context = np.random.random() >= self.context_condition_dropout_prob

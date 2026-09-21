@@ -2,6 +2,7 @@
 import collections
 import json
 import os
+import random
 from typing import Any, Dict, List, Tuple, Set, Optional, Union
 import torch
 
@@ -13,6 +14,28 @@ from robometer.utils.distributed import banner
 from robometer.utils.logger import get_logger
 
 logger = get_logger()
+
+
+def _tuple_random_state(value):
+    """Convert JSON-loaded random state lists back to tuples for random.setstate."""
+    if isinstance(value, list):
+        return tuple(_tuple_random_state(item) for item in value)
+    return value
+
+
+def random_offset_subsample_indices(num_frames: int, context_frames: int, rng: random.Random) -> list[int]:
+    """Return exactly context_frames evenly spaced indices with a random temporal phase."""
+    if num_frames < 1:
+        return []
+    if context_frames < 1:
+        raise ValueError(f"context_frames must be at least 1, got {context_frames}")
+
+    frame_spacing = num_frames / context_frames
+    random_offset = rng.random() * frame_spacing
+    return [
+        min(int(random_offset + frame_idx * frame_spacing), num_frames - 1)
+        for frame_idx in range(context_frames)
+    ]
 
 
 def flatten_dataset_paths(dataset_paths: Union[List[str], List[List[str]]]) -> List[str]:
@@ -74,6 +97,7 @@ class BaseDataset(torch.utils.data.Dataset):
         """
         self.config = config
         self.is_evaluation = is_evaluation
+        self._context_random = random.Random(getattr(config, "seed", 42) + 1)
 
         if is_evaluation and config.eval_datasets:
             self.datasets = flatten_dataset_paths(config.eval_datasets)
@@ -153,6 +177,77 @@ class BaseDataset(torch.utils.data.Dataset):
 
     def __len__(self):
         return len(self.dataset)
+
+    def _maybe_attach_context_trajectory(self, sample):
+        """Attach context when language-context conditioning is enabled."""
+        if getattr(self.config, "conditioning_mode", "language") == "language_context":
+            return self._attach_context_trajectory(sample)
+        return sample
+
+    def _attach_context_trajectory(self, sample):
+        """Attach a distinct successful same-task trajectory when one exists."""
+        if getattr(self, "pref_sampler", None) is not None:
+            trajectory_loader = self.pref_sampler
+        elif getattr(self, "progress_sampler", None) is not None:
+            trajectory_loader = self.progress_sampler
+        elif getattr(self, "sampler", None) is not None:
+            trajectory_loader = self.sampler
+        else:
+            return sample
+
+        if sample.sample_type == "preference":
+            task = sample.chosen_trajectory.task
+            excluded_ids = {sample.chosen_trajectory.id, sample.rejected_trajectory.id}
+        else:
+            task = sample.trajectory.task
+            excluded_ids = {sample.trajectory.id}
+
+        if None in excluded_ids:
+            logger.warning("Skipping context conditioning because a scored trajectory has no stable ID")
+            return sample
+
+        successful_indices = set(self._combined_indices.get("quality_indices", {}).get("successful", []))
+        candidate_indices = [
+            candidate_idx
+            for candidate_idx in self._combined_indices.get("task_indices", {}).get(task, [])
+            if candidate_idx in successful_indices
+            and self._cached_ids[candidate_idx] is not None
+            and self._cached_ids[candidate_idx] not in excluded_ids
+        ]
+        if not candidate_indices:
+            logger.trace(
+                f"[{type(self).__name__}] No distinct successful context trajectory exists for task {task!r}"
+            )
+            return sample
+
+        context_idx = self._context_random.choice(candidate_indices)
+        context_item = self.dataset[context_idx]
+        if context_item.get("quality_label") != "successful":
+            raise ValueError(
+                f"Context index metadata is inconsistent: trajectory {context_item.get('id')!r} "
+                f"has quality_label={context_item.get('quality_label')!r}"
+            )
+
+        frames_shape = context_item.get("frames_shape")
+        if frames_shape is None or len(frames_shape) == 0 or int(frames_shape[0]) < 1:
+            logger.warning(f"Skipping context trajectory {context_item.get('id')} because it has no frames")
+            return sample
+
+        frame_indices = random_offset_subsample_indices(
+            int(frames_shape[0]), self.config.context_frames, self._context_random
+        )
+        context_trajectory = trajectory_loader._get_traj_from_data(
+            context_item,
+            frame_indices=frame_indices,
+            pad_frames=False,
+            truncate_to_max_frames=False,
+        )
+        logger.trace(
+            f"[{type(self).__name__}] Using context {context_trajectory.id!r} "
+            f"from {context_trajectory.data_source!r} for task {task!r}; "
+            f"excluded={excluded_ids}, frames={len(frame_indices)}"
+        )
+        return sample.model_copy(update={"context_trajectory": context_trajectory})
 
     def _load_all_datasets(self) -> Tuple[Dataset, Dict[str, Any]]:
         """Load trajectory dataset using preprocessed index-based cache.

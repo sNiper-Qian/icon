@@ -2,7 +2,7 @@ from collections import defaultdict
 from typing import Dict, List, Optional, Any
 from random import Random
 
-from robometer.data.datasets.base import BaseDataset
+from robometer.data.datasets.base import BaseDataset, _tuple_random_state
 from robometer.data.samplers.pref import PrefSampler
 from robometer.data.samplers.progress import ProgressSampler
 from robometer.data.datasets.helpers import DataGenStrat
@@ -120,6 +120,7 @@ class StrategyFirstDataset(BaseDataset):
             "dataset": self._local_random.getstate() if hasattr(self, "_local_random") else None,
             "pref_sampler": self.pref_sampler._local_random.getstate() if self.pref_sampler else None,
             "progress_sampler": self.progress_sampler._local_random.getstate() if self.progress_sampler else None,
+            "context_sampler": self._context_random.getstate(),
         }
         return state
 
@@ -130,11 +131,13 @@ class StrategyFirstDataset(BaseDataset):
             state: Dictionary containing random state for dataset and all samplers
         """
         if state.get("dataset") and hasattr(self, "_local_random"):
-            self._local_random.setstate(state["dataset"])
+            self._local_random.setstate(_tuple_random_state(state["dataset"]))
         if state.get("pref_sampler") and self.pref_sampler:
-            self.pref_sampler._local_random.setstate(state["pref_sampler"])
+            self.pref_sampler._local_random.setstate(_tuple_random_state(state["pref_sampler"]))
         if state.get("progress_sampler") and self.progress_sampler:
-            self.progress_sampler._local_random.setstate(state["progress_sampler"])
+            self.progress_sampler._local_random.setstate(_tuple_random_state(state["progress_sampler"]))
+        if state.get("context_sampler"):
+            self._context_random.setstate(_tuple_random_state(state["context_sampler"]))
 
     def __len__(self):
         if self.max_samples is None:
@@ -155,7 +158,7 @@ class StrategyFirstDataset(BaseDataset):
         if strategy is None:
             # Fallback: try to generate sample without specific strategy
             logger.trace(f"[StrategyFirstDataset] No strategy selected, using sampler default")
-            return self._generate_without_specific_strategy(sample_type)
+            return self._maybe_attach_context_trajectory(self._generate_without_specific_strategy(sample_type))
 
         logger.trace(
             f"[StrategyFirstDataset] Selected strategy: {strategy.value if hasattr(strategy, 'value') else strategy}"
@@ -168,7 +171,7 @@ class StrategyFirstDataset(BaseDataset):
                 f"[StrategyFirstDataset] No viable data sources for strategy {strategy.value if hasattr(strategy, 'value') else strategy}, retrying..."
             )
             # Retry by selecting a different strategy/sample type
-            return self._generate_without_specific_strategy(sample_type)
+            return self._maybe_attach_context_trajectory(self._generate_without_specific_strategy(sample_type))
 
         # Step 4-6: Sample and generate using helper method
         # First try with preferred strategy
@@ -179,7 +182,7 @@ class StrategyFirstDataset(BaseDataset):
             preferred_strategy=strategy,
         )
         if sample is not None:
-            return sample
+            return self._maybe_attach_context_trajectory(sample)
 
         # If preferred strategy failed, try without strategy (let sampler choose its own)
         logger.trace(
@@ -193,11 +196,11 @@ class StrategyFirstDataset(BaseDataset):
             preferred_strategy=None,  # Let sampler select its own strategy
         )
         if sample is not None:
-            return sample
+            return self._maybe_attach_context_trajectory(sample)
 
         # All attempts failed for the selected sample type, try other samplers as fallback
         logger.trace(f"[StrategyFirstDataset] Failed to generate {sample_type} sample, trying other samplers...")
-        return self._try_other_samplers(sample_type)
+        return self._maybe_attach_context_trajectory(self._try_other_samplers(sample_type))
 
     def _select_sample_type(self) -> str:
         """Select a sample type based on sample_type_ratio."""
