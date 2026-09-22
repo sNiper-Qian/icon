@@ -123,6 +123,23 @@ uv run python scripts/example_inference_local.py \
 
 ## 🏋️ Training
 
+### HOST-style DTW/TCC alignment
+
+Train the standalone alignment module on pairs of distinct successful trajectories from the same task:
+
+```bash
+bash scripts/train_libero_alignment.sh
+```
+
+Every selected frame is encoded by Qwen as its own one-image sequence followed by
+`<|prog_token|>`. Task text and context trajectories are not passed to the model, and frames
+cannot attend to other frames before Smooth-DTW. The trainer projects the final-layer hidden
+state at `<|prog_token|>` to a normalized 128-dimensional embedding and optimizes symmetric
+temporal cycle-consistency plus Smooth-DTW path cost.
+
+The LIBERO script evaluates the `libero_pi0` evaluation split every 250 steps and logs the
+dataset-wide `eval_alignment_tcc`, `eval_alignment_dtw`, and combined `eval_loss` metrics.
+
 ### Training
 
 **Train on RBM-1M in-distribution and evaluate on RBM-1M-OOD**

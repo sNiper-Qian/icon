@@ -10,6 +10,7 @@ class ModelOutput:
     progress_logits: torch.Tensor | None = None
 
     hidden_states: torch.Tensor | None = None
+    alignment_embeddings: torch.Tensor | list[torch.Tensor] | None = None
 
 
 def convert_bins_to_continuous(bin_logits: torch.Tensor | np.ndarray) -> torch.Tensor | np.ndarray:

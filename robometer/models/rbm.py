@@ -86,6 +86,14 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         self.progress_head = self.progress_head.to(dtype=self.model_dtype)
         self.preference_head = self.preference_head.to(dtype=self.model_dtype)
         self.success_head = self.success_head.to(dtype=self.model_dtype)
+        self.alignment_dim = int(getattr(model_config, "alignment_dim", 128))
+        self.alignment_projection = None
+        if bool(getattr(model_config, "train_alignment_head", False)):
+            self.alignment_projection = nn.Linear(
+                hidden_size,
+                self.alignment_dim,
+                bias=bool(getattr(model_config, "alignment_projection_bias", False)),
+            ).to(dtype=self.model_dtype)
 
         self.all_tied_weights_keys = {}
 
@@ -411,6 +419,32 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
             # Split by batch index into list of tensors (variable token counts)
             return list(torch.split(all_hidden, token_counts.tolist()))
 
+    def extract_progress_token_hidden_states(
+        self,
+        hidden_state: torch.Tensor,
+        input_ids: torch.Tensor,
+    ) -> torch.Tensor | list[torch.Tensor]:
+        """Expose final-layer progress-token states before any prediction head."""
+        return self._extract_hidden_state_from_token(hidden_state, input_ids, "<|prog_token|>")
+
+    def _project_alignment_hidden_states(
+        self,
+        hidden_states: torch.Tensor | list[torch.Tensor],
+    ) -> torch.Tensor | list[torch.Tensor]:
+        """Apply the checkpointed alignment projection and feature-wise L2 normalization."""
+        if self.alignment_projection is None:
+            raise RuntimeError("Alignment projection is disabled; set model.train_alignment_head=true")
+        if isinstance(hidden_states, list):
+            return [
+                torch.nn.functional.normalize(self.alignment_projection(hidden), p=2, dim=-1)
+                for hidden in hidden_states
+            ]
+        return torch.nn.functional.normalize(self.alignment_projection(hidden_states), p=2, dim=-1)
+
+    def _alignment_output(self, hidden_state: torch.Tensor, input_ids: torch.Tensor) -> ModelOutput:
+        token_states = self.extract_progress_token_hidden_states(hidden_state, input_ids)
+        return ModelOutput(alignment_embeddings=self._project_alignment_hidden_states(token_states))
+
     def _forward_smolvlm(
         self,
         input_ids,
@@ -432,6 +466,8 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
             outputs = self.model(**model_kwargs, output_hidden_states=True, return_dict=True)
 
         hidden_state = outputs.hidden_states[-1]  # [B, seq_len, hidden_dim]
+        if sample_type == "alignment":
+            return self._alignment_output(hidden_state, input_ids), timing_raw
         progress_logits = {"A": None, "B": None}
         success_logits = {"A": None, "B": None}
 
@@ -547,6 +583,9 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                 outputs = self.model(**model_kwargs)
                 hidden_state = outputs.last_hidden_state  # [B, seq_len, hidden_dim]
 
+        if sample_type == "alignment":
+            return self._alignment_output(hidden_state, input_ids), timing_raw
+
         progress_logits = {"A": None, "B": None}
         success_logits = {"A": None, "B": None}
 
@@ -642,6 +681,9 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
             else:
                 outputs = self.model(**model_kwargs)
                 hidden_state = outputs.last_hidden_state  # [B, seq_len, hidden_dim]
+
+        if sample_type == "alignment":
+            return self._alignment_output(hidden_state, input_ids), timing_raw
 
         progress_logits = {"A": None, "B": None}
         success_logits = {"A": None, "B": None}
@@ -927,7 +969,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         pref_or_sim_logits = None
 
         # Extract all <|prog_token|> hidden states (returns list of tensors when multiple tokens)
-        all_prog_token_hidden = self._extract_hidden_state_from_token(hidden_state, input_ids, "<|prog_token|>")
+        all_prog_token_hidden = self.extract_progress_token_hidden_states(hidden_state, input_ids)
 
         if sample_type == "progress":
             # For progress samples, all tokens belong to trajectory A

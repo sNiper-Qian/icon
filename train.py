@@ -27,7 +27,7 @@ from robometer.configs.experiment_configs import (
 )
 from robometer.data.datasets.base import resolve_dataset_keys
 from robometer.data.datasets.helpers import show_available_datasets
-from robometer.trainers import RBMHeadsTrainer, ReWiNDTrainer
+from robometer.trainers import AlignmentTrainer, RBMHeadsTrainer, ReWiNDTrainer
 from robometer.utils.config_utils import convert_hydra_to_dataclass, display_config
 from robometer.utils.distributed import banner, is_rank_0
 from robometer.utils.logger import Logger, rank_0_info
@@ -70,6 +70,22 @@ torch.set_num_interop_threads(8)
 
 def train(cfg: ExperimentConfig):
     timing_raw = {}
+
+    if cfg.trainer_cls == "alignment":
+        if cfg.data.dataset_type != "alignment":
+            raise ValueError("trainer_cls=alignment requires data.dataset_type=alignment")
+        if not cfg.model.train_alignment_head:
+            raise ValueError("trainer_cls=alignment requires model.train_alignment_head=true")
+        if any((
+            cfg.model.train_progress_head,
+            cfg.model.train_preference_head,
+            cfg.model.train_success_head,
+        )):
+            raise ValueError("Progress, preference, and success heads must be disabled for alignment training")
+        if not cfg.model.use_multi_image or not cfg.model.use_per_frame_progress_token:
+            raise ValueError(
+                "Alignment training requires model.use_multi_image=true and model.use_per_frame_progress_token=true"
+            )
 
     run_name = cfg.training.exp_name
     if cfg.debug:
@@ -244,6 +260,7 @@ def train(cfg: ExperimentConfig):
     banner("Setting up trainer", f"Trainer class: {cfg.trainer_cls}")
     trainer_cls = {
         "rbm_heads": RBMHeadsTrainer,
+        "alignment": AlignmentTrainer,
         "rewind_transformer": ReWiNDTrainer,
         "rewind_scale_transformer": ReWiNDTrainer,
     }[cfg.trainer_cls]

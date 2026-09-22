@@ -1,0 +1,150 @@
+"""Same-task successful trajectory pairs for self-supervised temporal alignment."""
+
+from __future__ import annotations
+
+import random
+from typing import Any
+
+from robometer.data.dataset_types import AlignmentSample
+from robometer.data.datasets.base import BaseDataset, _tuple_random_state
+from robometer.data.samplers.base import RBMBaseSampler
+from robometer.utils.logger import get_logger
+
+logger = get_logger()
+
+
+def endpoint_jittered_subsample_indices(
+    num_frames: int,
+    sample_count: int,
+    jitter_fraction: float,
+    rng: random.Random,
+) -> list[int]:
+    """Uniformly sample unique ordered indices while fixing both endpoints."""
+    if sample_count < 2:
+        raise ValueError(f"sample_count must be at least 2, got {sample_count}")
+    if num_frames < sample_count:
+        raise ValueError(f"Cannot sample {sample_count} unique frames from a {num_frames}-frame trajectory")
+    if not 0.0 <= jitter_fraction < 0.5:
+        raise ValueError(f"jitter_fraction must be in [0, 0.5), got {jitter_fraction}")
+    if sample_count == 2:
+        return [0, num_frames - 1]
+
+    spacing = (num_frames - 1) / (sample_count - 1)
+    indices = [0]
+    for sample_idx in range(1, sample_count - 1):
+        nominal = sample_idx * spacing
+        jitter = rng.uniform(-jitter_fraction, jitter_fraction) * spacing
+        proposed = round(nominal + jitter)
+        lower = indices[-1] + 1
+        # Reserve one unique source frame for every remaining sample, including the endpoint.
+        upper = (num_frames - 1) - (sample_count - 1 - sample_idx)
+        indices.append(min(max(proposed, lower), upper))
+    indices.append(num_frames - 1)
+    return indices
+
+
+class AlignmentDataset(BaseDataset):
+    """Samples distinct successful trajectories from tasks with at least two valid executions."""
+
+    def __init__(self, config, is_evaluation: bool = False, max_samples: int | None = None, **kwargs):
+        # Alignment never consumes failed/suboptimal trajectories.
+        super().__init__(config, is_evaluation, filter_quality_labels=["successful"])
+        self.max_samples = max_samples
+        self._alignment_random = random.Random(config.seed + (211 if is_evaluation else 101))
+        self._trajectory_loader = RBMBaseSampler(
+            config=config,
+            dataset=self.dataset,
+            combined_indices=self._combined_indices,
+            dataset_success_cutoff_map=self.dataset_success_cutoff_map,
+            verbose=False,
+            random_seed=config.seed,
+            pad_frames=False,
+        )
+
+        required_frames = config.alignment_num_frames
+        self._eligible_by_task: dict[str, list[int]] = {}
+        for task, task_indices in self._combined_indices.get("optimal_by_task", {}).items():
+            valid_by_id: dict[str, int] = {}
+            for trajectory_idx in task_indices:
+                item = self.dataset[trajectory_idx]
+                trajectory_id = item.get("id")
+                shape = item.get("frames_shape")
+                frame_count = int(shape[0]) if shape is not None and len(shape) > 0 else 0
+                if (
+                    trajectory_id is not None
+                    and item.get("quality_label") == "successful"
+                    and frame_count >= required_frames
+                ):
+                    valid_by_id.setdefault(str(trajectory_id), trajectory_idx)
+            if len(valid_by_id) >= 2:
+                self._eligible_by_task[task] = list(valid_by_id.values())
+
+        self._anchors = [
+            (task, trajectory_idx)
+            for task, trajectory_indices in self._eligible_by_task.items()
+            for trajectory_idx in trajectory_indices
+        ]
+        if not self._anchors:
+            raise ValueError(
+                "Alignment training requires at least one task with two distinct successful trajectories, "
+                f"each containing at least {required_frames} frames"
+            )
+        logger.info(
+            f"Alignment dataset: {len(self._eligible_by_task)} eligible tasks, "
+            f"{len(self._anchors)} successful trajectory anchors"
+        )
+
+    def __len__(self) -> int:
+        return self.max_samples if self.max_samples is not None else len(self._anchors)
+
+    def get_random_state(self) -> dict[str, Any]:
+        return {"alignment_sampler": self._alignment_random.getstate()}
+
+    def set_random_state(self, state: dict[str, Any]) -> None:
+        if state.get("alignment_sampler"):
+            self._alignment_random.setstate(_tuple_random_state(state["alignment_sampler"]))
+
+    def _load_sampled_trajectory(self, item: dict, rng: random.Random):
+        frame_count = int(item["frames_shape"][0])
+        indices = endpoint_jittered_subsample_indices(
+            frame_count,
+            self.config.alignment_num_frames,
+            self.config.alignment_frame_jitter,
+            rng,
+        )
+        metadata = dict(item.get("metadata") or {})
+        metadata.update({"alignment_source_length": frame_count, "alignment_frame_indices": indices})
+        return self._trajectory_loader._get_traj_from_data(
+            item,
+            frame_indices=indices,
+            metadata=metadata,
+            pad_frames=False,
+            truncate_to_max_frames=False,
+        )
+
+    def __getitem__(self, index: int) -> AlignmentSample:
+        # Runtime I/O can still fail even after metadata validation. Resample a bounded number of times.
+        last_error: Exception | None = None
+        anchor_index = index % len(self._anchors)
+        # Validation must compare the same pair and frame samples at every evaluation.
+        rng = (
+            random.Random(self.config.seed + 211 + index * 1_000_003)
+            if self.is_evaluation
+            else self._alignment_random
+        )
+        for attempt in range(1, 11):
+            task, trajectory_a_idx = self._anchors[anchor_index]
+            candidates = [idx for idx in self._eligible_by_task[task] if idx != trajectory_a_idx]
+            trajectory_b_idx = rng.choice(candidates)
+            try:
+                trajectory_a = self._load_sampled_trajectory(self.dataset[trajectory_a_idx], rng)
+                trajectory_b = self._load_sampled_trajectory(self.dataset[trajectory_b_idx], rng)
+                return AlignmentSample(
+                    trajectory_a=trajectory_a,
+                    trajectory_b=trajectory_b,
+                    resample_attempts=attempt,
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                last_error = exc
+                anchor_index = rng.randrange(len(self._anchors))
+        raise RuntimeError("Failed to load a valid alignment pair after 10 attempts") from last_error

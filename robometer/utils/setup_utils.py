@@ -44,12 +44,14 @@ from robometer.configs.experiment_configs import (
     TrainingConfig,
 )
 from robometer.data.collators import (
+    AlignmentBatchCollator,
     BaseCollator,
     QwenVisionT5BatchCollator,
     ReWiNDBatchCollator,
     RBMBatchCollator,
 )
 from robometer.data.datasets import (
+    AlignmentDataset,
     RBMDataset,
     StrategyFirstDataset,
     BaseDataset,
@@ -1294,7 +1296,13 @@ def setup_model_and_processor(
     # Helper function to check if a parameter is a prediction head
     def is_prediction_head(name: str) -> bool:
         """Check if parameter belongs to a prediction head."""
-        head_patterns = ["progress_head", "success_head", "preference_head", "similarity_head"]
+        head_patterns = [
+            "progress_head",
+            "success_head",
+            "preference_head",
+            "similarity_head",
+            "alignment_projection",
+        ]
         return any(pattern in name for pattern in head_patterns)
 
     for name, param in model.named_parameters():
@@ -1308,6 +1316,12 @@ def setup_model_and_processor(
                 param.requires_grad = cfg.train_preference_head
             elif "similarity_head" in name:
                 param.requires_grad = False
+            elif "alignment_projection" in name:
+                param.requires_grad = cfg.train_alignment_head
+
+        # Frame pooling is bypassed because alignment always reads progress-token states.
+        elif cfg.train_alignment_head and "frame_pool_attn" in name:
+            param.requires_grad = False
 
         # 2. Handle base model parameters (vision/language) - skip if PEFT is applied
         elif is_base_model_param(name):
@@ -1339,6 +1353,7 @@ def setup_model_and_processor(
     logger.info(f"  - Progress head: {cfg.train_progress_head}")
     logger.info(f"  - Success head: {getattr(cfg, 'train_success_head', False)}")
     logger.info(f"  - Preference head: {cfg.train_preference_head}")
+    logger.info(f"  - Alignment projection: {cfg.train_alignment_head}")
 
     # When use_peft, skip verbose param list here; it will be printed after PEFT in setup_peft_model
     if not cfg.use_peft:
@@ -1492,6 +1507,7 @@ def setup_dataset(cfg: DataConfig, is_eval: bool = False, sampler_kwargs=None, *
     dataset_cls = {
         "rbm": RBMDataset,
         "strategy_first": StrategyFirstDataset,
+        "alignment": AlignmentDataset,
     }
 
     if cfg.dataset_type not in dataset_cls:
@@ -1543,7 +1559,11 @@ def setup_batch_collator(
             "Please set data.use_multi_image=True to use Molmo2 with multi-image input."
         )
 
-    if cfg.model.model_type == "qwen_vision_t5_causal":
+    if cfg.trainer_cls == "alignment":
+        if cfg.model.model_type != "default" or "Qwen" not in cfg.model.base_model_id:
+            raise ValueError("The alignment trainer requires model_type=default with a Qwen backbone")
+        batch_collator = AlignmentBatchCollator(**collator_kwargs)
+    elif cfg.model.model_type == "qwen_vision_t5_causal":
         fusion_config = cfg.model.qwen_vision_t5
         if isinstance(fusion_config, dict):
             fusion_config.setdefault("vision_model_id", cfg.model.base_model_id)

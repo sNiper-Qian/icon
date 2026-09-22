@@ -26,6 +26,13 @@ class ModelConfig(PretrainedConfig):
         default=False, metadata={"help": "Whether to train the preference prediction head"}
     )
     train_success_head: bool = field(default=False, metadata={"help": "Whether to train the success prediction head"})
+    train_alignment_head: bool = field(
+        default=False, metadata={"help": "Whether to train the trajectory-alignment projection head"}
+    )
+    alignment_dim: int = field(default=128, metadata={"help": "Dimension of normalized alignment embeddings"})
+    alignment_projection_bias: bool = field(
+        default=False, metadata={"help": "Whether the alignment projection uses a bias"}
+    )
 
     average_temporal_patches: bool = field(
         default=False,
@@ -203,6 +210,17 @@ class DataConfig:
         },
     )
 
+    alignment_num_frames: int = field(
+        default=24,
+        metadata={
+            "help": "Number of frames sampled from each full trajectory for alignment; first and last are retained"
+        },
+    )
+    alignment_frame_jitter: float = field(
+        default=0.15,
+        metadata={"help": "Interior-frame jitter as a fraction of uniform frame spacing"},
+    )
+
     # Data generation parameters
     sample_type_ratio: List[float] = field(
         default_factory=lambda: [1, 1, 1], metadata={"help": "Ratio of pref and progress samples"}
@@ -302,6 +320,10 @@ class DataConfig:
                 raise ValueError(f"{name} must be in [0, 1], got {probability}")
         if self.context_frames < 1:
             raise ValueError(f"context_frames must be at least 1, got {self.context_frames}")
+        if self.alignment_num_frames < 2:
+            raise ValueError(f"alignment_num_frames must be at least 2, got {self.alignment_num_frames}")
+        if not 0.0 <= self.alignment_frame_jitter < 0.5:
+            raise ValueError(f"alignment_frame_jitter must be in [0, 0.5), got {self.alignment_frame_jitter}")
 
 
 @dataclass
@@ -482,6 +504,15 @@ class LossConfig:
         default=10,
         metadata={"help": "Number of discrete bins for progress when using discrete loss (default: 10)"},
     )
+    alignment_softmax_temperature: float = field(default=0.1, metadata={"help": "HOST kappa temperature"})
+    alignment_sdtw_temperature: float = field(default=1.0, metadata={"help": "Smooth-DTW soft-min temperature"})
+    alignment_column_temperature: float = field(
+        default=0.1, metadata={"help": "Smooth-DTW column-normalization temperature"}
+    )
+    alignment_variance_weight: float = field(default=0.001, metadata={"help": "TCC variance weight"})
+    alignment_label_smoothing: float = field(default=0.1, metadata={"help": "TCC cycle-distribution smoothing"})
+    alignment_dtw_weight: float = field(default=0.3, metadata={"help": "Weight of normalized DTW path cost"})
+    alignment_variance_epsilon: float = field(default=1e-4, metadata={"help": "TCC variance floor"})
 
 
 @dataclass
@@ -566,7 +597,7 @@ class ExperimentConfig:
     debug: bool = field(default=False, metadata={"help": "Whether to run in debug mode"})
     trainer_cls: str = field(
         default="rbm_heads",
-        metadata={"help": "Trainer class: 'rbm_heads', 'rewind_transformer', 'rewind_scale_transformer'"},
+        metadata={"help": "Trainer class: 'rbm_heads', 'alignment', or a rewind trainer"},
     )
     model: ModelConfig = field(default_factory=ModelConfig)
     peft: PEFTConfig = field(default_factory=PEFTConfig)

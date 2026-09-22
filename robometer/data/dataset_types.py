@@ -67,4 +67,13 @@ class PreferenceSample(BaseModel):
     resample_attempts: int = 1
 
 
-SampleType = Union[PreferenceSample, ProgressSample]
+class AlignmentSample(BaseModel):
+    """Two distinct successful executions of the same task."""
+
+    trajectory_a: Trajectory
+    trajectory_b: Trajectory
+    sample_type: str = "alignment"
+    resample_attempts: int = 1
+
+
+SampleType = Union[PreferenceSample, ProgressSample, AlignmentSample]

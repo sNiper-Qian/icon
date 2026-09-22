@@ -29,6 +29,9 @@ model:
   train_progress_head: true     # Whether to train the progress prediction head
   train_preference_head: true   # Whether to train the preference prediction head
   train_success_head: true # Whether to train the success prediction head
+  train_alignment_head: false
+  alignment_dim: 128
+  alignment_projection_bias: false
   average_temporal_patches: false # Whether to average the patches for video frames when multi_image=False
   use_per_frame_progress_token: true # Inserts <|prog_token|> after each frame for per-frame progress prediction. Requires use_multi_image=True.
   # Pooling strategy used when extracting per-frame embeddings from vision token spans (multi-image mode), when use_per_frame_progress_token=False.
@@ -88,6 +91,8 @@ data:
   language_condition_dropout_prob: 0.0
   context_condition_dropout_prob: 0.0
   context_frames: 8  # Always sample this many evenly spaced context frames with a random offset
+  alignment_num_frames: 24
+  alignment_frame_jitter: 0.15
 
   # Data generation settings
   sample_type_ratio: [1, 0, 0]  # Ratio of preference, progress (progress absorbed in preference if predict_pref_progress is true). 
@@ -224,6 +229,13 @@ loss:
   predict_last_frame_progress: false  # If true, only compute progress loss for the last frame
   progress_loss_type: "discrete"  # Options: "l1", "l2", or "discrete" (default: "l2")
   progress_discrete_bins: 10  # Number of discrete bins for progress when using discrete loss (default: 10)
+  alignment_softmax_temperature: 0.1
+  alignment_sdtw_temperature: 1.0
+  alignment_column_temperature: 0.1
+  alignment_variance_weight: 0.001
+  alignment_label_smoothing: 0.1
+  alignment_dtw_weight: 0.3
+  alignment_variance_epsilon: 1.0e-4
 
 # =====================================================================================
 # Logging and Output Configuration

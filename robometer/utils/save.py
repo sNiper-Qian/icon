@@ -102,6 +102,7 @@ def _save_trainer_checkpoint_files(
                     or "preference_head" in name
                     or "similarity_head" in name
                     or "success_head" in name
+                    or "alignment_projection" in name
                 ):
                     rbm_state_dict[name] = param.data.cpu()
                 elif "frame_pool_attn" in name or "video_proj" in name or "text_proj" in name:
@@ -113,6 +114,7 @@ def _save_trainer_checkpoint_files(
                     or "preference_head" in name
                     or "similarity_head" in name
                     or "success_head" in name
+                    or "alignment_projection" in name
                 ):
                     rbm_state_dict[name] = buffer.cpu()
 
