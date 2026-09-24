@@ -109,7 +109,17 @@ def train(cfg: ExperimentConfig):
     checkpoint_to_load = cfg.training.load_from_checkpoint or cfg.training.resume_from_checkpoint
     if checkpoint_to_load:
         rank_0_info(f"Loading model from checkpoint: {checkpoint_to_load}")
-    update_cfg_with_pretrained_ckpt(cfg, checkpoint_to_load)
+    if cfg.training.load_backbone_only:
+        if cfg.training.resume_from_checkpoint:
+            raise ValueError("training.load_backbone_only cannot be combined with training.resume_from_checkpoint")
+        if not cfg.training.load_from_checkpoint:
+            raise ValueError("training.load_backbone_only requires training.load_from_checkpoint")
+        # Preserve this stage's head shapes and trainability flags. The checkpoint
+        # loader still restores the full Qwen backbone and its LoRA adapters.
+        cfg.model._load_checkpoint_heads = False
+        rank_0_info("Backbone-only stage load: preserving runtime config and initializing fresh prediction heads")
+    else:
+        update_cfg_with_pretrained_ckpt(cfg, checkpoint_to_load)
 
     banner("Setting up model and processor")
     with _timer("time/setup_model_and_processor", timing_raw=timing_raw):

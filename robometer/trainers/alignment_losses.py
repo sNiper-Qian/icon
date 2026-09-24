@@ -164,12 +164,31 @@ def temporal_cycle_consistency_loss(
     return per_sample.mean()
 
 
+def _progress_pearson(predicted: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Return one Pearson coefficient per trajectory, using zero for a constant prediction."""
+    predicted = predicted.float() - predicted.float().mean(dim=-1, keepdim=True)
+    target = target.float() - target.float().mean(dim=-1, keepdim=True)
+    numerator = (predicted * target).sum(dim=-1)
+    denominator = predicted.square().sum(dim=-1).sqrt() * target.square().sum(dim=-1).sqrt()
+    return torch.where(denominator > 0, numerator / denominator.clamp_min(1e-12), torch.zeros_like(numerator))
+
+
+def _as_batched_positions(positions: torch.Tensor, expected_shape: tuple[int, int]) -> torch.Tensor:
+    if positions.ndim == 1:
+        positions = positions.unsqueeze(0)
+    if tuple(positions.shape) != expected_shape:
+        raise ValueError(f"Expected trajectory positions with shape {expected_shape}, got {tuple(positions.shape)}")
+    return positions.float()
+
+
 def host_alignment_loss(
     trajectory_a: torch.Tensor,
     trajectory_b: torch.Tensor,
     config: AlignmentLossConfig,
     *,
     return_per_sample_metrics: bool = False,
+    trajectory_a_positions: torch.Tensor | None = None,
+    trajectory_b_positions: torch.Tensor | None = None,
 ) -> (
     tuple[torch.Tensor, dict[str, torch.Tensor]]
     | tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor]]
@@ -229,6 +248,29 @@ def host_alignment_loss(
         "alignment_dtw_ab": dtw_ab.detach(),
         "alignment_dtw_ba": dtw_ba.detach(),
     }
+    if (trajectory_a_positions is None) != (trajectory_b_positions is None):
+        raise ValueError("Both trajectory position tensors must be provided together")
+    if trajectory_a_positions is not None and trajectory_b_positions is not None:
+        positions_a = _as_batched_positions(
+            trajectory_a_positions,
+            (trajectory_a_batched.shape[0], trajectory_a_batched.shape[1]),
+        ).to(probabilities_ab.device)
+        positions_b = _as_batched_positions(
+            trajectory_b_positions,
+            (trajectory_b_batched.shape[0], trajectory_b_batched.shape[1]),
+        ).to(probabilities_ba.device)
+        probabilities_ab_batched = probabilities_ab.unsqueeze(0) if probabilities_ab.ndim == 2 else probabilities_ab
+        probabilities_ba_batched = probabilities_ba.unsqueeze(0) if probabilities_ba.ndim == 2 else probabilities_ba
+        # AB predicts A's progress from reference B; BA predicts query B's progress from reference A.
+        predicted_a = torch.bmm(probabilities_ab_batched, positions_b.unsqueeze(-1)).squeeze(-1)
+        predicted_b = torch.bmm(probabilities_ba_batched, positions_a.unsqueeze(-1)).squeeze(-1)
+        pearson_ab = _progress_pearson(predicted_a, positions_a)
+        pearson_ba = _progress_pearson(predicted_b, positions_b)
+        per_sample_metrics.update({
+            "alignment_progress_pearson": (0.5 * (pearson_ab + pearson_ba)).detach(),
+            "alignment_progress_pearson_ab": pearson_ab.detach(),
+            "alignment_progress_pearson_ba": pearson_ba.detach(),
+        })
     metrics = {
         key: value.mean() for key, value in per_sample_metrics.items()
     }

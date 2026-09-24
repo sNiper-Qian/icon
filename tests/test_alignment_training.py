@@ -6,21 +6,29 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.data import SequentialSampler
 from transformers import Qwen2_5_VLConfig, TrainingArguments
 
 from robometer.configs.experiment_configs import ExperimentConfig, ModelConfig
-from robometer.data.collators.alignment import AlignmentBatchCollator
+from robometer.data.collators.alignment import AlignmentBatchCollator, AlignmentImageAugmenter
 from robometer.data.collators.rbm_heads import RBMBatchCollator
+from robometer.data.collators.utils import convert_frames_to_pil_images
 from robometer.data.dataset_types import AlignmentSample, Trajectory
 from robometer.data.datasets import alignment as alignment_dataset_module
-from robometer.data.datasets.alignment import AlignmentDataset, endpoint_jittered_subsample_indices
+from robometer.data.datasets.alignment import (
+    AlignmentDataset,
+    alignment_frame_count_range,
+    endpoint_jittered_subsample_indices,
+)
 from robometer.models.rbm import RBM
 from robometer.models.utils import ModelOutput
+from robometer.trainers.alignment_augmentation import BatchedAlignmentPatchAugmenter
 from robometer.trainers.alignment_losses import (
     AlignmentLossConfig,
     host_alignment_loss,
     smooth_dtw_probabilities,
 )
+from robometer.trainers.alignment_trainer import AlignmentBatchFrameCountSampler
 from robometer.utils.setup_utils import setup_batch_collator
 
 
@@ -71,10 +79,13 @@ def test_original_trainer_still_selects_original_batch_collator():
     config = ExperimentConfig()
     config.trainer_cls = "rbm_heads"
     config.model.base_model_id = "Qwen/Qwen2.5-VL-test"
+    # Alignment-only settings must be ignored even when globally enabled in config.yaml.
+    config.data.alignment_image_augmentation = True
 
     collator = setup_batch_collator(SimpleNamespace(), None, config)
 
     assert type(collator) is RBMBatchCollator
+    assert not hasattr(collator, "image_augmenter")
 
 
 def test_endpoint_jittered_sampling_is_fixed_ordered_and_endpoint_preserving():
@@ -88,6 +99,33 @@ def test_endpoint_jittered_sampling_is_fixed_ordered_and_endpoint_preserving():
 def test_endpoint_jittered_sampling_rejects_short_trajectories():
     with pytest.raises(ValueError, match="Cannot sample"):
         endpoint_jittered_subsample_indices(7, 8, 0.15, random.Random(0))
+
+
+def test_alignment_frame_count_range_preserves_legacy_fixed_count():
+    assert alignment_frame_count_range(SimpleNamespace(alignment_num_frames=24)) == (24, 24)
+
+
+def test_alignment_frame_count_range_supports_variable_counts():
+    config = SimpleNamespace(alignment_num_frames=24, alignment_min_frames=18, alignment_max_frames=32)
+    assert alignment_frame_count_range(config) == (18, 32)
+
+
+def test_alignment_batch_sampler_keeps_lengths_constant_across_ddp_ranks():
+    sampler = AlignmentBatchFrameCountSampler(
+        SequentialSampler(range(16)),
+        batch_size=2,
+        num_processes=2,
+        frame_counts=tuple(range(18, 33)),
+        seed=7,
+    )
+
+    sampled = list(sampler)
+    # Two consecutive pre-sharding batches become one rank-0/rank-1 DDP step.
+    for start in range(0, len(sampled), 4):
+        counts = {entry[1:] for entry in sampled[start : start + 4]}
+        assert len(counts) == 1
+    assert all(18 <= count_a <= 32 and 18 <= count_b <= 32 for _, count_a, count_b in sampled)
+    assert all(count_a != count_b for _, count_a, count_b in sampled)
 
 
 class _Dataset:
@@ -144,6 +182,8 @@ def test_alignment_dataset_skips_singleton_tasks_and_returns_distinct_successes(
     config = SimpleNamespace(
         seed=3,
         alignment_num_frames=5,
+        alignment_min_frames=5,
+        alignment_max_frames=7,
         alignment_frame_jitter=0.15,
         load_embeddings=False,
         max_success=1.0,
@@ -161,7 +201,13 @@ def test_alignment_dataset_skips_singleton_tasks_and_returns_distinct_successes(
     assert sample.trajectory_a.id != sample.trajectory_b.id
     assert sample.trajectory_a.task == sample.trajectory_b.task == "eligible"
     assert sample.trajectory_a.quality_label == sample.trajectory_b.quality_label == "successful"
-    assert sample.trajectory_a.frames_shape[0] == sample.trajectory_b.frames_shape[0] == 5
+    sampled_lengths = (sample.trajectory_a.frames_shape[0], sample.trajectory_b.frames_shape[0])
+    assert all(5 <= length <= 7 for length in sampled_lengths)
+    assert sampled_lengths[0] != sampled_lengths[1]
+
+    batch_scheduled_sample = dataset[(0, 5, 7)]
+    assert batch_scheduled_sample.trajectory_a.frames_shape[0] == 5
+    assert batch_scheduled_sample.trajectory_b.frames_shape[0] == 7
     for trajectory in (sample.trajectory_a, sample.trajectory_b):
         indices = trajectory.metadata["alignment_frame_indices"]
         assert indices[0] == 0
@@ -171,6 +217,11 @@ def test_alignment_dataset_skips_singleton_tasks_and_returns_distinct_successes(
     first_eval_sample = evaluation_dataset[0]
     repeated_eval_sample = evaluation_dataset[0]
     assert first_eval_sample.trajectory_b.id == repeated_eval_sample.trajectory_b.id
+    assert first_eval_sample.trajectory_a.frames_shape == repeated_eval_sample.trajectory_a.frames_shape
+    assert first_eval_sample.trajectory_b.frames_shape == repeated_eval_sample.trajectory_b.frames_shape
+    assert first_eval_sample.trajectory_a.frames_shape[0] != first_eval_sample.trajectory_b.frames_shape[0]
+    assert first_eval_sample.trajectory_a.metadata["alignment_is_evaluation"] is True
+    assert first_eval_sample.trajectory_b.metadata["alignment_is_evaluation"] is True
     assert (
         first_eval_sample.trajectory_a.metadata["alignment_frame_indices"]
         == repeated_eval_sample.trajectory_a.metadata["alignment_frame_indices"]
@@ -187,7 +238,7 @@ class _Tokenizer:
         return 99
 
 
-def _alignment_trajectory(trajectory_id, task):
+def _alignment_trajectory(trajectory_id, task, metadata=None):
     frames = np.zeros((3, 4, 4, 3), dtype=np.uint8)
     return Trajectory(
         id=trajectory_id,
@@ -196,7 +247,83 @@ def _alignment_trajectory(trajectory_id, task):
         data_source="test",
         frames=frames,
         frames_shape=frames.shape,
+        metadata=metadata,
     )
+
+
+def test_alignment_image_augmenter_adds_clamped_float_range_noise():
+    augmenter = AlignmentImageAugmenter(
+        brightness=0.0,
+        contrast=0.0,
+        saturation=0.0,
+        hue=0.0,
+        crop_scale=(1.0, 1.0),
+        crop_ratio=(1.0, 1.0),
+        gaussian_blur_p=0.0,
+        blur_sigma=(0.1, 1.0),
+        grayscale_p=0.0,
+        noise_p=1.0,
+        noise_std=0.1,
+    )
+    image = convert_frames_to_pil_images(np.full((1, 16, 16, 3), 128, dtype=np.uint8))[0]
+    torch.manual_seed(7)
+
+    augmented = np.asarray(augmenter(image))
+
+    assert augmented.shape == (16, 16, 3)
+    assert augmented.dtype == np.uint8
+    assert augmented.min() >= 0 and augmented.max() <= 255
+    assert not np.array_equal(augmented, np.asarray(image))
+
+
+def _batched_alignment_augmenter(**overrides):
+    kwargs = {
+        "patch_size": 4,
+        "temporal_patch_size": 2,
+        "merge_size": 2,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+        "brightness": 0.0,
+        "contrast": 0.0,
+        "saturation": 0.0,
+        "hue": 0.0,
+        "crop_scale": (1.0, 1.0),
+        "crop_ratio": (1.0, 1.0),
+        "gaussian_blur_p": 0.0,
+        "blur_sigma": (0.1, 1.0),
+        "grayscale_p": 0.0,
+        "noise_p": 0.0,
+        "noise_std": 0.0,
+    }
+    kwargs.update(overrides)
+    return BatchedAlignmentPatchAugmenter(**kwargs)
+
+
+def test_batched_alignment_augmentation_preserves_qwen_patch_layout_exactly():
+    augmenter = _batched_alignment_augmenter()
+    images = torch.rand(3, 3, 16, 16)
+
+    packed = augmenter._pack_images(images, grid_h=4, grid_w=4)
+    restored = augmenter._unpack_images(packed, grid_h=4, grid_w=4)
+
+    torch.testing.assert_close(restored, images, rtol=0, atol=0)
+    torch.testing.assert_close(augmenter._pack_images(restored, 4, 4), packed, rtol=0, atol=0)
+
+
+def test_batched_alignment_augmentation_changes_training_pixels_independently():
+    augmenter = _batched_alignment_augmenter(noise_p=1.0, noise_std=0.1)
+    images = torch.full((3, 3, 16, 16), 0.5)
+    packed = augmenter._pack_images((images - 0.5) / 0.5, grid_h=4, grid_w=4).reshape(-1, 96)
+    grids = torch.tensor([[1, 4, 4]] * 3)
+    torch.manual_seed(7)
+
+    augmented = augmenter(packed, grids)
+
+    assert augmented.shape == packed.shape
+    assert torch.isfinite(augmented).all()
+    assert not torch.equal(augmented, packed)
+    chunks = augmented.reshape(3, 16, 96)
+    assert not torch.equal(chunks[0], chunks[1])
 
 
 def test_alignment_collator_builds_one_task_free_sequence_per_frame():
@@ -221,12 +348,55 @@ def test_alignment_collator_builds_one_task_free_sequence_per_frame():
     batch = collator([sample])
 
     assert batch["trajectory_lengths"].tolist() == [3, 3]
+    torch.testing.assert_close(
+        batch["trajectory_positions"],
+        torch.tensor([0.0, 0.5, 1.0, 0.0, 0.5, 1.0]),
+    )
+    assert batch["trajectory_ids"] == ["a", "b"]
     assert len(captured) == 6
     assert "SECRET TASK TEXT" not in repr(captured)
     for conversation in captured:
         content = conversation[0]["content"]
         assert [entry["type"] for entry in content] == ["image", "text"]
         assert content[1]["text"] == "<|prog_token|>"
+
+
+def test_alignment_collator_augments_training_frames_but_not_evaluation_frames():
+    collator = AlignmentBatchCollator.__new__(AlignmentBatchCollator)
+    collator.processor = SimpleNamespace(tokenizer=_Tokenizer())
+    collator.base_model_id = "Qwen/Qwen3-VL-4B-Instruct"
+    collator.use_multi_image = True
+    collator.use_per_frame_progress_token = True
+    collator.inference = False
+    collator._prepare_frames_for_conversation = lambda frames, prefix: (frames, {})
+    collator._process_conversation = lambda conversations: {
+        "input_ids": torch.tensor([[1, 99, 2]] * len(conversations))
+    }
+    augmented_frames = []
+
+    def record_augmentation(image):
+        augmented_frames.append(image)
+        return image
+
+    collator.image_augmenter = record_augmentation
+    training_sample = AlignmentSample(
+        trajectory_a=_alignment_trajectory("train-a", "task", {"alignment_is_evaluation": False}),
+        trajectory_b=_alignment_trajectory("train-b", "task", {"alignment_is_evaluation": False}),
+    )
+    collator([training_sample])
+    assert len(augmented_frames) == 6
+
+    augmented_frames.clear()
+    evaluation_sample = AlignmentSample(
+        trajectory_a=_alignment_trajectory("eval-a", "task", {"alignment_is_evaluation": True}),
+        trajectory_b=_alignment_trajectory("eval-b", "task", {"alignment_is_evaluation": True}),
+    )
+    collator([evaluation_sample])
+    assert not augmented_frames
+
+    collator.inference = True
+    collator([training_sample])
+    assert not augmented_frames
 
 
 def test_alignment_projection_uses_progress_token_hidden_state_without_progress_head():
@@ -278,10 +448,10 @@ class _AlignmentEvalDataset(torch.utils.data.Dataset):
         generator = torch.Generator().manual_seed(11)
         self.samples = [
             {
-                "trajectory_a": torch.randn(5, 8, generator=generator),
-                "trajectory_b": torch.randn(7, 8, generator=generator),
+                "trajectory_a": torch.randn(length_a, 8, generator=generator),
+                "trajectory_b": torch.randn(length_b, 8, generator=generator),
             }
-            for _ in range(3)
+            for length_a, length_b in ((5, 7), (6, 9), (8, 5))
         ]
 
     def __len__(self):
@@ -309,6 +479,7 @@ def _alignment_eval_collator(samples):
     return {
         "model_inputs": {"features": torch.cat(trajectories_a + trajectories_b)},
         "trajectory_lengths": torch.tensor(lengths),
+        "trajectory_positions": torch.cat([torch.linspace(0.0, 1.0, length) for length in lengths]),
         "num_pairs": len(samples),
     }
 
@@ -349,11 +520,13 @@ def test_alignment_trainer_evaluation_reports_dataset_dtw_and_tcc(tmp_path):
             F.normalize(sample["trajectory_a"], p=2, dim=-1),
             F.normalize(sample["trajectory_b"], p=2, dim=-1),
             loss_config,
+            trajectory_a_positions=torch.linspace(0.0, 1.0, sample["trajectory_a"].shape[0]),
+            trajectory_b_positions=torch.linspace(0.0, 1.0, sample["trajectory_b"].shape[0]),
         )[1]
         for sample in dataset.samples
     ]
 
     assert torch.isfinite(torch.tensor(metrics["eval_loss"]))
-    for name in ("alignment_dtw", "alignment_tcc"):
+    for name in ("alignment_dtw", "alignment_tcc", "alignment_progress_pearson"):
         expected_mean = torch.stack([sample_metrics[name] for sample_metrics in expected]).mean()
         assert metrics[f"eval_{name}"] == pytest.approx(float(expected_mean), rel=1e-5)

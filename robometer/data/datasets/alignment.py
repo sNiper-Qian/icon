@@ -13,6 +13,21 @@ from robometer.utils.logger import get_logger
 logger = get_logger()
 
 
+def alignment_frame_count_range(config) -> tuple[int, int]:
+    """Resolve variable-count settings while preserving fixed-count legacy checkpoints."""
+    minimum = getattr(config, "alignment_min_frames", None)
+    maximum = getattr(config, "alignment_max_frames", None)
+    if minimum is None and maximum is None:
+        fixed_count = int(config.alignment_num_frames)
+        return fixed_count, fixed_count
+    if minimum is None or maximum is None:
+        raise ValueError("alignment_min_frames and alignment_max_frames must be set together")
+    minimum, maximum = int(minimum), int(maximum)
+    if minimum < 2 or maximum < minimum:
+        raise ValueError(f"Invalid alignment frame-count range [{minimum}, {maximum}]")
+    return minimum, maximum
+
+
 def endpoint_jittered_subsample_indices(
     num_frames: int,
     sample_count: int,
@@ -46,7 +61,16 @@ def endpoint_jittered_subsample_indices(
 class AlignmentDataset(BaseDataset):
     """Samples distinct successful trajectories from tasks with at least two valid executions."""
 
-    def __init__(self, config, is_evaluation: bool = False, max_samples: int | None = None, **kwargs):
+    def __init__(
+        self,
+        config,
+        is_evaluation: bool = False,
+        max_samples: int | None = None,
+        allowed_tasks: set[str] | None = None,
+        excluded_tasks: set[str] | None = None,
+        excluded_trajectory_ids: set[str] | None = None,
+        **kwargs,
+    ):
         # Alignment never consumes failed/suboptimal trajectories.
         super().__init__(config, is_evaluation, filter_quality_labels=["successful"])
         self.max_samples = max_samples
@@ -61,9 +85,15 @@ class AlignmentDataset(BaseDataset):
             pad_frames=False,
         )
 
-        required_frames = config.alignment_num_frames
+        minimum_frames, maximum_frames = alignment_frame_count_range(config)
+        self._alignment_frame_counts = tuple(range(minimum_frames, maximum_frames + 1))
+        required_frames = maximum_frames
         self._eligible_by_task: dict[str, list[int]] = {}
+        excluded_tasks = excluded_tasks or set()
+        excluded_trajectory_ids = excluded_trajectory_ids or set()
         for task, task_indices in self._combined_indices.get("optimal_by_task", {}).items():
+            if (allowed_tasks is not None and task not in allowed_tasks) or task in excluded_tasks:
+                continue
             valid_by_id: dict[str, int] = {}
             for trajectory_idx in task_indices:
                 item = self.dataset[trajectory_idx]
@@ -72,6 +102,7 @@ class AlignmentDataset(BaseDataset):
                 frame_count = int(shape[0]) if shape is not None and len(shape) > 0 else 0
                 if (
                     trajectory_id is not None
+                    and str(trajectory_id) not in excluded_trajectory_ids
                     and item.get("quality_label") == "successful"
                     and frame_count >= required_frames
                 ):
@@ -104,16 +135,21 @@ class AlignmentDataset(BaseDataset):
         if state.get("alignment_sampler"):
             self._alignment_random.setstate(_tuple_random_state(state["alignment_sampler"]))
 
-    def _load_sampled_trajectory(self, item: dict, rng: random.Random):
+    def _load_sampled_trajectory(self, item: dict, sample_count: int, rng: random.Random):
         frame_count = int(item["frames_shape"][0])
         indices = endpoint_jittered_subsample_indices(
             frame_count,
-            self.config.alignment_num_frames,
+            sample_count,
             self.config.alignment_frame_jitter,
             rng,
         )
         metadata = dict(item.get("metadata") or {})
-        metadata.update({"alignment_source_length": frame_count, "alignment_frame_indices": indices})
+        metadata.update({
+            "alignment_source_length": frame_count,
+            "alignment_frame_indices": indices,
+            "alignment_sample_count": sample_count,
+            "alignment_is_evaluation": self.is_evaluation,
+        })
         return self._trajectory_loader._get_traj_from_data(
             item,
             frame_indices=indices,
@@ -122,8 +158,19 @@ class AlignmentDataset(BaseDataset):
             truncate_to_max_frames=False,
         )
 
-    def __getitem__(self, index: int) -> AlignmentSample:
+    def __getitem__(self, index: int | tuple[int, int, int]) -> AlignmentSample:
         # Runtime I/O can still fail even after metadata validation. Resample a bounded number of times.
+        requested_counts = None
+        if isinstance(index, tuple):
+            if len(index) != 3:
+                raise ValueError(f"Expected (dataset_index, frames_a, frames_b), got {index}")
+            index, sample_count_a, sample_count_b = (int(value) for value in index)
+            requested_counts = (sample_count_a, sample_count_b)
+            if any(count not in self._alignment_frame_counts for count in requested_counts):
+                raise ValueError(
+                    f"Requested alignment frame counts {requested_counts} outside "
+                    f"{self._alignment_frame_counts[0]}-{self._alignment_frame_counts[-1]}"
+                )
         last_error: Exception | None = None
         anchor_index = index % len(self._anchors)
         # Validation must compare the same pair and frame samples at every evaluation.
@@ -136,9 +183,15 @@ class AlignmentDataset(BaseDataset):
             task, trajectory_a_idx = self._anchors[anchor_index]
             candidates = [idx for idx in self._eligible_by_task[task] if idx != trajectory_a_idx]
             trajectory_b_idx = rng.choice(candidates)
+            if requested_counts is not None:
+                sample_count_a, sample_count_b = requested_counts
+            elif len(self._alignment_frame_counts) == 1:
+                sample_count_a = sample_count_b = self._alignment_frame_counts[0]
+            else:
+                sample_count_a, sample_count_b = rng.sample(self._alignment_frame_counts, 2)
             try:
-                trajectory_a = self._load_sampled_trajectory(self.dataset[trajectory_a_idx], rng)
-                trajectory_b = self._load_sampled_trajectory(self.dataset[trajectory_b_idx], rng)
+                trajectory_a = self._load_sampled_trajectory(self.dataset[trajectory_a_idx], sample_count_a, rng)
+                trajectory_b = self._load_sampled_trajectory(self.dataset[trajectory_b_idx], sample_count_b, rng)
                 return AlignmentSample(
                     trajectory_a=trajectory_a,
                     trajectory_b=trajectory_b,

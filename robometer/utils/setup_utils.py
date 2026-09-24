@@ -8,22 +8,23 @@ This file contains setup functions that can be reused across different training 
 import json
 import os
 from pathlib import Path
-from typing import Tuple, Optional, Any
+from typing import Any
+
 import torch
+from huggingface_hub import snapshot_download
+from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors import safe_open
 from safetensors.torch import load_file
-from peft import LoraConfig, get_peft_model, PeftModel
-from huggingface_hub import snapshot_download
 from transformers import (
     AutoImageProcessor,
     AutoModel,
     AutoModelForImageTextToText,
     AutoProcessor,
     AutoTokenizer,
+    BitsAndBytesConfig,
     Qwen2_5_VLForConditionalGeneration,
     Qwen2_5_VLModel,
     TrainingArguments,
-    BitsAndBytesConfig,
 )
 
 # Try to import Qwen3 models if available
@@ -47,15 +48,15 @@ from robometer.data.collators import (
     AlignmentBatchCollator,
     BaseCollator,
     QwenVisionT5BatchCollator,
-    ReWiNDBatchCollator,
     RBMBatchCollator,
+    ReWiNDBatchCollator,
 )
 from robometer.data.datasets import (
     AlignmentDataset,
-    RBMDataset,
-    StrategyFirstDataset,
     BaseDataset,
+    RBMDataset,
     RepeatedDataset,
+    StrategyFirstDataset,
 )
 from robometer.data.datasets.custom_eval import CustomEvalDataset
 from robometer.models import RBM, QwenVisionT5CausalConfig, QwenVisionT5CausalRBM, ReWiNDTransformer
@@ -66,7 +67,7 @@ logger = get_logger()
 from robometer.utils.save import parse_hf_model_id_and_revision, resolve_checkpoint_path
 
 
-def _get_rbm_peft_target(rbm_model: RBM) -> tuple[Optional[str], Optional[PeftModel]]:
+def _get_rbm_peft_target(rbm_model: RBM) -> tuple[str | None, PeftModel | None]:
     """Return the PEFT-wrapped RBM component, if any."""
     root = getattr(rbm_model, "model", None)
     if isinstance(root, PeftModel):
@@ -88,7 +89,7 @@ def model_has_peft(rbm_model: RBM) -> bool:
     return _get_rbm_peft_target(rbm_model)[1] is not None
 
 
-def _infer_peft_target_from_keys(keys: list[str]) -> Optional[str]:
+def _infer_peft_target_from_keys(keys: list[str]) -> str | None:
     """Infer which RBM submodule owns the adapter keys."""
     adapter_keys = [k for k in keys if "lora_A" in k or "lora_B" in k]
     if not adapter_keys:
@@ -260,6 +261,25 @@ def _load_checkpoint_weights_from_safetensors(
         file_state_dict = load_file(str(safetensors_file))
         checkpoint_state_dict.update(file_state_dict)
 
+    load_checkpoint_heads = bool(getattr(cfg, "_load_checkpoint_heads", True))
+    if not load_checkpoint_heads:
+        custom_head_markers = (
+            "progress_head.",
+            "preference_head.",
+            "success_head.",
+            "alignment_projection.",
+            "frame_pool_attn.",
+        )
+        original_key_count = len(checkpoint_state_dict)
+        checkpoint_state_dict = {
+            key: value
+            for key, value in checkpoint_state_dict.items()
+            if not any(marker in key for marker in custom_head_markers)
+        }
+        logger.info(
+            f"Backbone-only load: skipped {original_key_count - len(checkpoint_state_dict)} custom-head parameters"
+        )
+
     # Check what adapter keys are in checkpoint
     checkpoint_adapter_keys = [k for k in checkpoint_state_dict.keys() if "lora_A" in k or "lora_B" in k]
     logger.info(f"Found {len(checkpoint_adapter_keys)} adapter parameters in checkpoint")
@@ -278,11 +298,11 @@ def _load_checkpoint_weights_from_safetensors(
     model_keys = set(model_state_dict.keys())
 
     # Log sample model keys to understand structure
-    sample_model_keys = [k for k in list(model_keys)[:10]]
+    sample_model_keys = list(list(model_keys)[:10])
     logger.info(f"Sample model keys (first 10): {sample_model_keys}")
 
     # Log sample checkpoint keys to understand structure
-    sample_ckpt_keys = [k for k in list(checkpoint_state_dict.keys())[:10]]
+    sample_ckpt_keys = list(list(checkpoint_state_dict.keys())[:10])
     logger.info(f"Sample checkpoint keys (first 10): {sample_ckpt_keys}")
 
     # Check if model has adapter keys and what structure they use
@@ -307,6 +327,14 @@ def _load_checkpoint_weights_from_safetensors(
         else:
             # Try different remapping strategies
             potential_keys = []
+
+            # Full checkpoints saved while PEFT wrapped the entire RBM can gain an
+            # extra ``model`` component.  Reconstructing that same target around an
+            # already-created RBM produces keys without the duplicate component.
+            if ckpt_key.startswith("model.base_model.model.model."):
+                potential_keys.append(
+                    ckpt_key.replace("model.base_model.model.model.", "model.base_model.model.", 1)
+                )
 
             # Strategy 1 (PEFT): Map "model.model." -> "model.base_model.model.model." (for PEFT wrapped in RBM)
             # This handles the case where Unsloth saved the full model from model.model
@@ -395,22 +423,21 @@ def _load_checkpoint_weights_from_safetensors(
             else f"Unexpected keys: {other_unexpected}"
         )
 
-    # Verify progress_head loaded correctly
-    after_progress_head = model.progress_head[0].weight
-    progress_head_loaded = not torch.allclose(before_progress_head, after_progress_head, atol=1e-6)
+    # Verify progress_head loaded correctly when the caller requested checkpoint heads.
+    if load_checkpoint_heads:
+        after_progress_head = model.progress_head[0].weight
+        progress_head_loaded = not torch.allclose(before_progress_head, after_progress_head, atol=1e-6)
 
-    logger.info(
-        f"Progress head - Before: shape={before_progress_head.shape}, sum={before_progress_head.sum():.6f} | "
-        f"After: shape={after_progress_head.shape}, sum={after_progress_head.sum():.6f} | "
-        f"Loaded: {progress_head_loaded}"
-    )
+        logger.info(
+            f"Progress head - Before: shape={before_progress_head.shape}, sum={before_progress_head.sum():.6f} | "
+            f"After: shape={after_progress_head.shape}, sum={after_progress_head.sum():.6f} | "
+            f"Loaded: {progress_head_loaded}"
+        )
 
-    if not progress_head_loaded:
-        logger.error("Progress head weights did not change after loading checkpoint!")
-        logger.error("This indicates the checkpoint weights were not loaded correctly.")
-        import ipdb
-
-        ipdb.set_trace()  # Breakpoint if progress_head didn't load
+        if not progress_head_loaded:
+            raise RuntimeError("Progress-head weights did not change while loading the checkpoint")
+    else:
+        logger.info("Backbone-only load: retained newly initialized prediction heads")
 
     # Verify adapter weights loaded correctly only when this helper loads them.
     # If load_adapters=False, PeftModel.from_pretrained has already loaded adapters
@@ -456,6 +483,10 @@ def _load_checkpoint_weights_from_safetensors(
                     potential_keys.append(ckpt_key.replace("model.model.", "model.base_model.model.model.", 1))
                     # Strategy 2: Fallback
                     potential_keys.append(ckpt_key.replace("model.model.", "model.", 1))
+                if ckpt_key.startswith("model.base_model.model.model."):
+                    potential_keys.append(
+                        ckpt_key.replace("model.base_model.model.model.", "model.base_model.model.", 1)
+                    )
 
                 # Check if any remapped key exists in model
                 for remapped_key in potential_keys:
@@ -474,10 +505,7 @@ def _load_checkpoint_weights_from_safetensors(
             adapter_loaded_correctly = False
 
     if not adapter_loaded_correctly:
-        logger.error("Adapter weights did not load correctly!")
-        import ipdb
-
-        ipdb.set_trace()  # Breakpoint if adapters didn't load correctly
+        raise RuntimeError("Adapter weights did not load correctly")
 
     logger.info(f"Successfully loaded checkpoint weights from {checkpoint_path}")
 
@@ -486,10 +514,10 @@ def _load_base_model_with_unsloth(
     cfg: ModelConfig,
     torch_dtype: torch.dtype,
     extra_kwargs: dict,
-    peft_config: Optional[PEFTConfig] = None,
+    peft_config: PEFTConfig | None = None,
     loading_from_checkpoint: bool = False,
     apply_peft: bool = True,
-) -> Tuple[Any, Any]:
+) -> tuple[Any, Any]:
     """
     Load base model using Unsloth's FastVisionModel.
 
@@ -568,7 +596,7 @@ def _load_base_model_standard(
     cfg: ModelConfig,
     torch_dtype: torch.dtype,
     extra_kwargs: dict,
-    bnb: Optional[BitsAndBytesConfig],
+    bnb: BitsAndBytesConfig | None,
 ) -> Any:
     """
     Load base model using standard transformers loading.
@@ -1001,7 +1029,7 @@ def setup_model_and_processor(
 
     # Determine if we're loading from a checkpoint and inspect any PEFT artifacts/weights.
     loading_from_checkpoint = bool(hf_model_id)
-    checkpoint_path_for_load: Optional[str] = None
+    checkpoint_path_for_load: str | None = None
     checkpoint_peft_info = {
         "has_adapter_files": False,
         "has_adapter_weights": False,
@@ -1377,7 +1405,7 @@ def _get_vl_inner_model(rbm_model: RBM):
     return m
 
 
-def setup_peft_model(rbm_model: RBM, cfg: PEFTConfig, target_module: Optional[str] = None) -> RBM:
+def setup_peft_model(rbm_model: RBM, cfg: PEFTConfig, target_module: str | None = None) -> RBM:
     """Shared function to apply PEFT configuration to the model."""
 
     logger.info("Using PEFT/LoRA training...")
@@ -1562,6 +1590,22 @@ def setup_batch_collator(
     if cfg.trainer_cls == "alignment":
         if cfg.model.model_type != "default" or "Qwen" not in cfg.model.base_model_id:
             raise ValueError("The alignment trainer requires model_type=default with a Qwen backbone")
+        collator_kwargs.update({
+            # Training augmentation is applied to Qwen's packed image batch on the GPU by
+            # AlignmentTrainer. Keep the PIL collator path disabled for normal training.
+            "alignment_image_augmentation": False,
+            "alignment_aug_brightness": getattr(cfg.data, "alignment_aug_brightness", 0.20),
+            "alignment_aug_contrast": getattr(cfg.data, "alignment_aug_contrast", 0.20),
+            "alignment_aug_saturation": getattr(cfg.data, "alignment_aug_saturation", 0.15),
+            "alignment_aug_hue": getattr(cfg.data, "alignment_aug_hue", 0.03),
+            "alignment_aug_crop_scale": getattr(cfg.data, "alignment_aug_crop_scale", (0.90, 1.00)),
+            "alignment_aug_crop_ratio": getattr(cfg.data, "alignment_aug_crop_ratio", (0.95, 1.05)),
+            "alignment_aug_gaussian_blur_p": getattr(cfg.data, "alignment_aug_gaussian_blur_p", 0.10),
+            "alignment_aug_blur_sigma": getattr(cfg.data, "alignment_aug_blur_sigma", (0.10, 1.00)),
+            "alignment_aug_grayscale_p": getattr(cfg.data, "alignment_aug_grayscale_p", 0.03),
+            "alignment_aug_noise_p": getattr(cfg.data, "alignment_aug_noise_p", 0.10),
+            "alignment_aug_noise_std": getattr(cfg.data, "alignment_aug_noise_std", 0.01),
+        })
         batch_collator = AlignmentBatchCollator(**collator_kwargs)
     elif cfg.model.model_type == "qwen_vision_t5_causal":
         fusion_config = cfg.model.qwen_vision_t5

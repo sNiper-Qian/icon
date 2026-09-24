@@ -2,11 +2,66 @@
 
 from __future__ import annotations
 
+import random
+
 import numpy as np
 import torch
+from torch.utils.data import Sampler, SequentialSampler
 from transformers import Trainer
 
+from robometer.data.datasets.alignment import alignment_frame_count_range
+from robometer.trainers.alignment_augmentation import BatchedAlignmentPatchAugmenter
 from robometer.trainers.alignment_losses import AlignmentLossConfig, host_alignment_loss
+
+
+class AlignmentBatchFrameCountSampler(Sampler):
+    """Attach one deterministic frame-count pair to every distributed batch.
+
+    Accelerate normally assigns consecutive pre-sharding batches to consecutive
+    ranks. Reusing each count pair for ``num_processes`` batches therefore gives
+    every rank the same A/B lengths for one distributed training step.
+    """
+
+    def __init__(
+        self,
+        sampler: Sampler,
+        *,
+        batch_size: int,
+        num_processes: int,
+        frame_counts: tuple[int, ...],
+        seed: int,
+    ):
+        self.sampler = sampler
+        self.batch_size = int(batch_size)
+        self.num_processes = max(int(num_processes), 1)
+        self.frame_counts = tuple(int(count) for count in frame_counts)
+        self.seed = int(seed)
+        self.epoch = 0
+        if self.batch_size < 1:
+            raise ValueError("Alignment batch size must be positive")
+        if not self.frame_counts:
+            raise ValueError("Alignment frame-count schedule cannot be empty")
+
+    def __len__(self) -> int:
+        return len(self.sampler)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        if hasattr(self.sampler, "set_epoch"):
+            self.sampler.set_epoch(epoch)
+
+    def _frame_counts_for_distributed_batch(self, batch_index: int) -> tuple[int, int]:
+        if len(self.frame_counts) == 1:
+            return self.frame_counts[0], self.frame_counts[0]
+        rng = random.Random(self.seed + self.epoch * 1_000_003 + batch_index * 97_409)
+        return tuple(rng.sample(self.frame_counts, 2))
+
+    def __iter__(self):
+        for position, dataset_index in enumerate(self.sampler):
+            pre_sharding_batch = position // self.batch_size
+            distributed_batch = pre_sharding_batch // self.num_processes
+            sample_count_a, sample_count_b = self._frame_counts_for_distributed_batch(distributed_batch)
+            yield int(dataset_index), sample_count_a, sample_count_b
 
 
 class AlignmentTrainer(Trainer):
@@ -17,6 +72,7 @@ class AlignmentTrainer(Trainer):
         self.experiment_logger = logger
         self._last_alignment_metrics: dict[str, float] = {}
         self._eval_per_sample_metrics: dict[str, torch.Tensor] | None = None
+        self._eval_metric_names: tuple[str, ...] | None = None
         loss = config.loss
         self.alignment_loss_config = AlignmentLossConfig(
             softmax_temperature=loss.alignment_softmax_temperature,
@@ -28,6 +84,54 @@ class AlignmentTrainer(Trainer):
             variance_epsilon=loss.alignment_variance_epsilon,
         )
         super().__init__(*args, **kwargs)
+        self.alignment_image_augmenter = None
+        data_config = getattr(config, "data", None)
+        if data_config is not None and getattr(data_config, "alignment_image_augmentation", False):
+            image_processor = self.data_collator.processor.image_processor
+            self.alignment_image_augmenter = BatchedAlignmentPatchAugmenter(
+                patch_size=image_processor.patch_size,
+                temporal_patch_size=image_processor.temporal_patch_size,
+                merge_size=image_processor.merge_size,
+                image_mean=image_processor.image_mean,
+                image_std=image_processor.image_std,
+                brightness=data_config.alignment_aug_brightness,
+                contrast=data_config.alignment_aug_contrast,
+                saturation=data_config.alignment_aug_saturation,
+                hue=data_config.alignment_aug_hue,
+                crop_scale=data_config.alignment_aug_crop_scale,
+                crop_ratio=data_config.alignment_aug_crop_ratio,
+                gaussian_blur_p=data_config.alignment_aug_gaussian_blur_p,
+                blur_sigma=data_config.alignment_aug_blur_sigma,
+                grayscale_p=data_config.alignment_aug_grayscale_p,
+                noise_p=data_config.alignment_aug_noise_p,
+                noise_std=data_config.alignment_aug_noise_std,
+            )
+
+    def _alignment_frame_count_sampler(self, sampler: Sampler, batch_size: int, *, evaluation: bool) -> Sampler:
+        minimum, maximum = alignment_frame_count_range(self.config.data)
+        return AlignmentBatchFrameCountSampler(
+            sampler,
+            batch_size=batch_size,
+            num_processes=self.args.world_size,
+            frame_counts=tuple(range(minimum, maximum + 1)),
+            seed=int(self.config.data.seed) + (211 if evaluation else 101),
+        )
+
+    def _get_train_sampler(self, train_dataset=None):
+        sampler = super()._get_train_sampler(train_dataset)
+        if sampler is None or not hasattr(self.config, "data"):
+            return sampler
+        return self._alignment_frame_count_sampler(sampler, self.args.train_batch_size, evaluation=False)
+
+    def _get_eval_sampler(self, eval_dataset):
+        # Always provide a sampler so Accelerate can shard the deterministic
+        # frame-count schedule the same way it shards training batches.
+        sampler = super()._get_eval_sampler(eval_dataset)
+        if not hasattr(self.config, "data"):
+            return sampler
+        if sampler is None:
+            sampler = SequentialSampler(eval_dataset)
+        return self._alignment_frame_count_sampler(sampler, self.args.eval_batch_size, evaluation=True)
 
     @staticmethod
     def _split_sequences(embeddings: torch.Tensor, lengths: list[int]) -> list[torch.Tensor]:
@@ -41,6 +145,10 @@ class AlignmentTrainer(Trainer):
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         del num_items_in_batch
         model_inputs = dict(inputs["model_inputs"])
+        if model.training and self.alignment_image_augmenter is not None:
+            model_inputs["pixel_values"] = self.alignment_image_augmenter(
+                model_inputs["pixel_values"], model_inputs["image_grid_thw"]
+            )
         model_output, _ = model(**model_inputs, sample_type="alignment")
         embeddings = model_output.alignment_embeddings
         if isinstance(embeddings, list):
@@ -57,8 +165,13 @@ class AlignmentTrainer(Trainer):
         sequences = self._split_sequences(embeddings, lengths)
         sequences_a = sequences[:num_pairs]
         sequences_b = sequences[num_pairs:]
+        position_sequences = None
+        if "trajectory_positions" in inputs:
+            position_sequences = self._split_sequences(inputs["trajectory_positions"], lengths)
+        positions_a = position_sequences[:num_pairs] if position_sequences is not None else [None] * num_pairs
+        positions_b = position_sequences[num_pairs:] if position_sequences is not None else [None] * num_pairs
 
-        # Fixed-count training takes the vectorized path; variable lengths remain supported.
+        # Batch-consistent lengths take the vectorized path; A and B may still differ.
         if len(set(lengths[:num_pairs])) == 1 and len(set(lengths[num_pairs:])) == 1:
             trajectory_a = torch.stack(sequences_a, dim=0)
             trajectory_b = torch.stack(sequences_b, dim=0)
@@ -67,6 +180,8 @@ class AlignmentTrainer(Trainer):
                 trajectory_b,
                 self.alignment_loss_config,
                 return_per_sample_metrics=not model.training,
+                trajectory_a_positions=torch.stack(positions_a) if position_sequences is not None else None,
+                trajectory_b_positions=torch.stack(positions_b) if position_sequences is not None else None,
             )
             if model.training:
                 loss, metrics = result
@@ -74,8 +189,16 @@ class AlignmentTrainer(Trainer):
                 loss, metrics, self._eval_per_sample_metrics = result
         else:
             pair_results = [
-                host_alignment_loss(sequence_a, sequence_b, self.alignment_loss_config)
-                for sequence_a, sequence_b in zip(sequences_a, sequences_b, strict=True)
+                host_alignment_loss(
+                    sequence_a,
+                    sequence_b,
+                    self.alignment_loss_config,
+                    trajectory_a_positions=position_a,
+                    trajectory_b_positions=position_b,
+                )
+                for sequence_a, sequence_b, position_a, position_b in zip(
+                    sequences_a, sequences_b, positions_a, positions_b, strict=True
+                )
             ]
             loss = torch.stack([result[0] for result in pair_results]).mean()
             metrics = {
@@ -101,6 +224,7 @@ class AlignmentTrainer(Trainer):
         if not self._eval_per_sample_metrics:
             raise RuntimeError("Alignment evaluation did not produce per-sample metrics")
         metric_names = tuple(self._eval_per_sample_metrics)
+        self._eval_metric_names = metric_names
         metric_values = torch.stack([self._eval_per_sample_metrics[name] for name in metric_names], dim=-1)
         return loss.detach().mean(), metric_values, None
 
@@ -122,14 +246,9 @@ class AlignmentTrainer(Trainer):
         )
         if output.predictions is None:
             raise RuntimeError("Alignment evaluation produced no component metrics")
-        metric_names = (
-            "alignment_tcc",
-            "alignment_tcc_ab",
-            "alignment_tcc_ba",
-            "alignment_dtw",
-            "alignment_dtw_ab",
-            "alignment_dtw_ba",
-        )
+        metric_names = self._eval_metric_names
+        if metric_names is None:
+            raise RuntimeError("Alignment evaluation produced no metric names")
         predictions = np.asarray(output.predictions)
         if predictions.ndim != 2 or predictions.shape[1] != len(metric_names):
             raise RuntimeError(f"Unexpected alignment evaluation metric shape: {predictions.shape}")

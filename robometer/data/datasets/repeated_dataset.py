@@ -21,4 +21,8 @@ class RepeatedDataset(Dataset):
     def __getitem__(self, index: int):
         if self._len == 0:
             raise IndexError("Underlying dataset is empty")
+        if isinstance(index, tuple):
+            # Alignment samplers attach batch-level frame counts to the dataset
+            # index. Preserve that metadata while wrapping only the index itself.
+            return self.dataset[(index[0] % self._len, *index[1:])]
         return self.dataset[index % self._len]

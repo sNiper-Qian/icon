@@ -91,8 +91,22 @@ data:
   language_condition_dropout_prob: 0.0
   context_condition_dropout_prob: 0.0
   context_frames: 8  # Always sample this many evenly spaced context frames with a random offset
-  alignment_num_frames: 24
+  alignment_num_frames: 24  # Legacy fixed-count fallback for old configs/checkpoints
+  alignment_min_frames: 16
+  alignment_max_frames: 32
   alignment_frame_jitter: 0.15
+  alignment_image_augmentation: true
+  alignment_aug_brightness: 0.20
+  alignment_aug_contrast: 0.20
+  alignment_aug_saturation: 0.15
+  alignment_aug_hue: 0.03
+  alignment_aug_crop_scale: [0.90, 1.00]
+  alignment_aug_crop_ratio: [0.95, 1.05]
+  alignment_aug_gaussian_blur_p: 0.10
+  alignment_aug_blur_sigma: [0.10, 1.00]
+  alignment_aug_grayscale_p: 0.03
+  alignment_aug_noise_p: 0.10
+  alignment_aug_noise_std: 0.01
 
   # Data generation settings
   sample_type_ratio: [1, 0, 0]  # Ratio of preference, progress (progress absorbed in preference if predict_pref_progress is true). 
@@ -194,6 +208,7 @@ training:
   
   # Checkpoint loading (setup_utils loads weights; optimizer/step not restored)
   load_from_checkpoint: null  # Hub path or local path to load model weights at setup
+  load_backbone_only: false  # Keep current stage config and initialize fresh prediction heads
   # Full resume (restore optimizer state and step counter)
   resume_from_checkpoint: null  # Set to checkpoint path for full resume, null otherwise
   
