@@ -209,6 +209,7 @@ training:
   # Checkpoint loading (setup_utils loads weights; optimizer/step not restored)
   load_from_checkpoint: null  # Hub path or local path to load model weights at setup
   load_backbone_only: false  # Keep current stage config and initialize fresh prediction heads
+  reset_progress_token: false  # Reset only <|prog_token|>'s embedding row; preserve existing trainability
   # Full resume (restore optimizer state and step counter)
   resume_from_checkpoint: null  # Set to checkpoint path for full resume, null otherwise
   

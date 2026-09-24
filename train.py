@@ -40,6 +40,7 @@ from robometer.utils.save import (
 from robometer.utils.setup_utils import (
     create_training_arguments,
     model_has_peft,
+    reset_token_embedding_row,
     setup_batch_collator,
     setup_dataset,
     setup_model_and_processor,
@@ -109,6 +110,11 @@ def train(cfg: ExperimentConfig):
     checkpoint_to_load = cfg.training.load_from_checkpoint or cfg.training.resume_from_checkpoint
     if checkpoint_to_load:
         rank_0_info(f"Loading model from checkpoint: {checkpoint_to_load}")
+    if cfg.training.reset_progress_token and cfg.training.resume_from_checkpoint:
+        raise ValueError(
+            "training.reset_progress_token cannot be combined with training.resume_from_checkpoint; "
+            "use training.load_from_checkpoint so the reset is not overwritten by Trainer resume"
+        )
     if cfg.training.load_backbone_only:
         if cfg.training.resume_from_checkpoint:
             raise ValueError("training.load_backbone_only cannot be combined with training.resume_from_checkpoint")
@@ -139,6 +145,17 @@ def train(cfg: ExperimentConfig):
     else:
         peft_rbm_model = rbm_model
         rank_0_info("PEFT not enabled, using full model")
+
+    if cfg.training.reset_progress_token:
+        reset_token_embedding_row(
+            peft_rbm_model,
+            tokenizer,
+            "<|prog_token|>",
+            seed=int(cfg.data.seed),
+        )
+        rank_0_info(
+            "Reset <|prog_token|> to a different fresh embedding without changing embedding trainability"
+        )
 
     if cfg.model.quantization:
         peft_rbm_model = prepare_model_for_kbit_training(peft_rbm_model)

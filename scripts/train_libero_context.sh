@@ -9,6 +9,7 @@ CUDA_VISIBLE_DEVICES=0 accelerate launch \
     trainer_cls=rbm_heads \
     "training.load_from_checkpoint='logs/libero_host_alignment/ckpt-eval_loss=-0.9314_step=500'" \
     training.load_backbone_only=true \
+    training.reset_progress_token=true \
     model.base_model_id=Qwen/Qwen3-VL-4B-Instruct \
     model.use_peft=true \
     model.use_unsloth=true \
@@ -49,7 +50,7 @@ CUDA_VISIBLE_DEVICES=0 accelerate launch \
     training.save_strategy=no \
     training.save_steps=200 \
     training.overwrite_output_dir=true \
-    training.exp_name=libero_context_from_host_step500 \
+    training.exp_name=libero_context_from_host_step500_reset_progress_token \
     'custom_eval.eval_types=[reward_alignment,policy_ranking]' \
     'custom_eval.reward_alignment=[libero_pi0]' \
     'custom_eval.policy_ranking=[libero_pi0]' \

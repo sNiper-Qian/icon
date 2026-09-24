@@ -89,6 +89,67 @@ def model_has_peft(rbm_model: RBM) -> bool:
     return _get_rbm_peft_target(rbm_model)[1] is not None
 
 
+@torch.no_grad()
+def reset_token_embedding_row(
+    rbm_model: RBM,
+    tokenizer: Any,
+    token: str,
+    *,
+    seed: int,
+) -> int:
+    """Reset one input-embedding row without changing parameter trainability."""
+    vocabulary = tokenizer.get_vocab()
+    if token not in vocabulary:
+        raise ValueError(f"Cannot reset missing tokenizer token: {token}")
+    token_id = int(vocabulary[token])
+
+    backbone = getattr(rbm_model, "model", rbm_model)
+    if isinstance(backbone, PeftModel):
+        backbone = backbone.get_base_model()
+    get_input_embeddings = getattr(backbone, "get_input_embeddings", None)
+    if not callable(get_input_embeddings):
+        raise ValueError(f"Backbone {type(backbone).__name__} does not expose input embeddings")
+
+    embeddings = get_input_embeddings()
+    if embeddings is None or not hasattr(embeddings, "weight"):
+        raise ValueError(f"Backbone {type(backbone).__name__} returned no input embedding weight")
+    weight = embeddings.weight
+    if not 0 <= token_id < weight.shape[0]:
+        raise ValueError(f"Token id {token_id} is outside embedding table with {weight.shape[0]} rows")
+
+    previous_row = weight[token_id].detach().clone()
+    was_trainable = weight.requires_grad
+    backbone_config = getattr(backbone, "config", getattr(rbm_model, "config", None))
+    text_config = getattr(backbone_config, "text_config", backbone_config)
+    initializer_range = float(getattr(text_config, "initializer_range", 0.02))
+
+    # Generate on CPU for identical initialization on every distributed rank.
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(int(seed) + token_id)
+    fresh_row = None
+    for _ in range(8):
+        candidate = torch.empty(weight.shape[1], dtype=torch.float32, device="cpu")
+        candidate.normal_(mean=0.0, std=initializer_range, generator=generator)
+        candidate = candidate.to(device=weight.device, dtype=weight.dtype)
+        if not torch.equal(candidate, previous_row):
+            fresh_row = candidate
+            break
+    if fresh_row is None:
+        raise RuntimeError(f"Failed to generate a new embedding row for {token}")
+
+    weight[token_id].copy_(fresh_row)
+    if torch.equal(weight[token_id], previous_row):
+        raise RuntimeError(f"Reset embedding row for {token} is identical to its previous value")
+    if weight.requires_grad != was_trainable:
+        raise RuntimeError("Resetting a token row unexpectedly changed embedding trainability")
+
+    logger.info(
+        f"Reset input-embedding row {token_id} ({token}); initializer_std={initializer_range}, "
+        f"trainable={weight.requires_grad}"
+    )
+    return token_id
+
+
 def _infer_peft_target_from_keys(keys: list[str]) -> str | None:
     """Infer which RBM submodule owns the adapter keys."""
     adapter_keys = [k for k in keys if "lora_A" in k or "lora_B" in k]

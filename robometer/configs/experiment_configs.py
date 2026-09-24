@@ -471,6 +471,15 @@ class TrainingConfig:
             "help": "Load backbone/adapter weights while keeping the current stage config and newly initialized heads"
         },
     )
+    reset_progress_token: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Replace only the <|prog_token|> input-embedding row with a fresh initialization after loading "
+                "model/checkpoint weights; this does not change whether the embedding table is trainable"
+            )
+        },
+    )
     overwrite_output_dir: bool = field(
         default=False,
         metadata={
