@@ -12,6 +12,7 @@ from transformers import Trainer
 from robometer.data.datasets.alignment import alignment_frame_count_range
 from robometer.trainers.alignment_augmentation import BatchedAlignmentPatchAugmenter
 from robometer.trainers.alignment_losses import AlignmentLossConfig, host_alignment_loss
+from robometer.trainers.tcc_only_loss import TCCOnlyLoss
 
 
 class AlignmentBatchFrameCountSampler(Sampler):
@@ -83,6 +84,15 @@ class AlignmentTrainer(Trainer):
             dtw_weight=loss.alignment_dtw_weight,
             variance_epsilon=loss.alignment_variance_epsilon,
         )
+        self.alignment_loss_type = str(getattr(loss, "alignment_loss_type", "host")).lower()
+        if self.alignment_loss_type == "host":
+            self.tcc_only_loss = None
+        elif self.alignment_loss_type == "tcc_only":
+            self.tcc_only_loss = TCCOnlyLoss(self.alignment_loss_config)
+        else:
+            raise ValueError(
+                f"Unsupported alignment loss type: {self.alignment_loss_type!r}; expected 'host' or 'tcc_only'"
+            )
         super().__init__(*args, **kwargs)
         self.alignment_image_augmenter = None
         data_config = getattr(config, "data", None)
@@ -142,6 +152,11 @@ class AlignmentTrainer(Trainer):
             )
         return list(torch.split(embeddings, lengths, dim=0))
 
+    def _compute_alignment_loss(self, trajectory_a, trajectory_b, **kwargs):
+        if self.tcc_only_loss is not None:
+            return self.tcc_only_loss(trajectory_a, trajectory_b, **kwargs)
+        return host_alignment_loss(trajectory_a, trajectory_b, self.alignment_loss_config, **kwargs)
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         del num_items_in_batch
         model_inputs = dict(inputs["model_inputs"])
@@ -175,10 +190,9 @@ class AlignmentTrainer(Trainer):
         if len(set(lengths[:num_pairs])) == 1 and len(set(lengths[num_pairs:])) == 1:
             trajectory_a = torch.stack(sequences_a, dim=0)
             trajectory_b = torch.stack(sequences_b, dim=0)
-            result = host_alignment_loss(
+            result = self._compute_alignment_loss(
                 trajectory_a,
                 trajectory_b,
-                self.alignment_loss_config,
                 return_per_sample_metrics=not model.training,
                 trajectory_a_positions=torch.stack(positions_a) if position_sequences is not None else None,
                 trajectory_b_positions=torch.stack(positions_b) if position_sequences is not None else None,
@@ -189,10 +203,9 @@ class AlignmentTrainer(Trainer):
                 loss, metrics, self._eval_per_sample_metrics = result
         else:
             pair_results = [
-                host_alignment_loss(
+                self._compute_alignment_loss(
                     sequence_a,
                     sequence_b,
-                    self.alignment_loss_config,
                     trajectory_a_positions=position_a,
                     trajectory_b_positions=position_b,
                 )
@@ -236,7 +249,7 @@ class AlignmentTrainer(Trainer):
         ignore_keys=None,
         metric_key_prefix="eval",
     ):
-        """Add distributed, sample-weighted DTW/TCC means to standard evaluation metrics."""
+        """Add distributed, sample-weighted alignment means to standard evaluation metrics."""
         output = super().evaluation_loop(
             dataloader,
             description,

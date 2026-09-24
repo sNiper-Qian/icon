@@ -244,6 +244,7 @@ loss:
   predict_last_frame_progress: false  # If true, only compute progress loss for the last frame
   progress_loss_type: "discrete"  # Options: "l1", "l2", or "discrete" (default: "l2")
   progress_discrete_bins: 10  # Number of discrete bins for progress when using discrete loss (default: 10)
+  alignment_loss_type: "host"  # "host" (Smooth-DTW + TCC) or "tcc_only" (direct beta + unchanged TCC)
   alignment_softmax_temperature: 0.1
   alignment_sdtw_temperature: 1.0
   alignment_column_temperature: 0.1

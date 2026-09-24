@@ -27,8 +27,14 @@ from robometer.trainers.alignment_losses import (
     AlignmentLossConfig,
     host_alignment_loss,
     smooth_dtw_probabilities,
+    temporal_cycle_consistency_loss,
 )
 from robometer.trainers.alignment_trainer import AlignmentBatchFrameCountSampler
+from robometer.trainers.tcc_only_loss import (
+    TCCOnlyLoss,
+    direct_correspondence_probabilities,
+    tcc_only_alignment_loss,
+)
 from robometer.utils.setup_utils import setup_batch_collator
 
 
@@ -443,6 +449,87 @@ def test_host_alignment_loss_is_symmetric_and_has_finite_gradients():
     assert torch.isfinite(trajectory_b.grad).all()
 
 
+def test_direct_correspondence_is_normalized_similarity_softmax():
+    generator = torch.Generator().manual_seed(13)
+    trajectory_a = torch.randn(2, 5, 8, generator=generator)
+    trajectory_b = torch.randn(2, 7, 8, generator=generator)
+    temperature = 0.17
+
+    probabilities = direct_correspondence_probabilities(
+        trajectory_a,
+        trajectory_b,
+        softmax_temperature=temperature,
+    )
+    normalized_a = F.normalize(trajectory_a.float(), p=2, dim=-1)
+    normalized_b = F.normalize(trajectory_b.float(), p=2, dim=-1)
+    similarity = -torch.cdist(normalized_a, normalized_b, p=2).square()
+    expected = torch.softmax(similarity / temperature, dim=-1)
+
+    torch.testing.assert_close(probabilities, expected)
+    torch.testing.assert_close(probabilities.sum(dim=-1), torch.ones(2, 5))
+
+
+def test_tcc_only_changes_only_correspondence_generation(monkeypatch):
+    import robometer.trainers.alignment_losses as alignment_losses
+
+    def _forbidden_dtw(*_args, **_kwargs):
+        raise AssertionError("TCC-only loss must not call Smooth-DTW")
+
+    monkeypatch.setattr(alignment_losses, "smooth_dtw_probabilities", _forbidden_dtw)
+    generator = torch.Generator().manual_seed(17)
+    trajectory_a = torch.randn(2, 5, 8, generator=generator, requires_grad=True)
+    trajectory_b = torch.randn(2, 7, 8, generator=generator, requires_grad=True)
+    config = AlignmentLossConfig(
+        softmax_temperature=0.23,
+        variance_weight=0.007,
+        label_smoothing=0.13,
+        variance_epsilon=3e-4,
+    )
+
+    probabilities_ab = direct_correspondence_probabilities(
+        trajectory_a,
+        trajectory_b,
+        softmax_temperature=config.softmax_temperature,
+    )
+    probabilities_ba = direct_correspondence_probabilities(
+        trajectory_b,
+        trajectory_a,
+        softmax_temperature=config.softmax_temperature,
+    )
+    expected_ab = temporal_cycle_consistency_loss(
+        trajectory_a,
+        trajectory_b,
+        probabilities_ab,
+        softmax_temperature=config.softmax_temperature,
+        variance_weight=config.variance_weight,
+        label_smoothing=config.label_smoothing,
+        variance_epsilon=config.variance_epsilon,
+        reduction="none",
+    )
+    expected_ba = temporal_cycle_consistency_loss(
+        trajectory_b,
+        trajectory_a,
+        probabilities_ba,
+        softmax_temperature=config.softmax_temperature,
+        variance_weight=config.variance_weight,
+        label_smoothing=config.label_smoothing,
+        variance_epsilon=config.variance_epsilon,
+        reduction="none",
+    )
+
+    loss, metrics = TCCOnlyLoss(config)(trajectory_a, trajectory_b)
+    expected = (0.5 * (expected_ab + expected_ba)).mean()
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(metrics["alignment_tcc"], expected)
+    assert not any("dtw" in name for name in metrics)
+
+    reverse_loss, _ = tcc_only_alignment_loss(trajectory_b, trajectory_a, config)
+    torch.testing.assert_close(loss, reverse_loss)
+    loss.backward()
+    assert torch.isfinite(trajectory_a.grad).all()
+    assert torch.isfinite(trajectory_b.grad).all()
+
+
 class _AlignmentEvalDataset(torch.utils.data.Dataset):
     def __init__(self):
         generator = torch.Generator().manual_seed(11)
@@ -530,3 +617,53 @@ def test_alignment_trainer_evaluation_reports_dataset_dtw_and_tcc(tmp_path):
     for name in ("alignment_dtw", "alignment_tcc", "alignment_progress_pearson"):
         expected_mean = torch.stack([sample_metrics[name] for sample_metrics in expected]).mean()
         assert metrics[f"eval_{name}"] == pytest.approx(float(expected_mean), rel=1e-5)
+
+
+def test_alignment_trainer_selects_tcc_only_and_omits_dtw_metrics(tmp_path):
+    from robometer.trainers.alignment_trainer import AlignmentTrainer
+
+    loss_config = AlignmentLossConfig()
+    config = SimpleNamespace(
+        loss=SimpleNamespace(
+            alignment_loss_type="tcc_only",
+            alignment_softmax_temperature=loss_config.softmax_temperature,
+            alignment_sdtw_temperature=loss_config.sdtw_temperature,
+            alignment_column_temperature=loss_config.column_temperature,
+            alignment_variance_weight=loss_config.variance_weight,
+            alignment_label_smoothing=loss_config.label_smoothing,
+            alignment_dtw_weight=loss_config.dtw_weight,
+            alignment_variance_epsilon=loss_config.variance_epsilon,
+        )
+    )
+    dataset = _AlignmentEvalDataset()
+    trainer = AlignmentTrainer(
+        model=_AlignmentEvalModel(),
+        args=TrainingArguments(
+            output_dir=str(tmp_path),
+            per_device_eval_batch_size=2,
+            report_to=[],
+            remove_unused_columns=False,
+            use_cpu=True,
+        ),
+        eval_dataset=dataset,
+        data_collator=_alignment_eval_collator,
+        config=config,
+    )
+
+    metrics = trainer.evaluate()
+    expected = [
+        tcc_only_alignment_loss(
+            F.normalize(sample["trajectory_a"], p=2, dim=-1),
+            F.normalize(sample["trajectory_b"], p=2, dim=-1),
+            loss_config,
+            trajectory_a_positions=torch.linspace(0.0, 1.0, sample["trajectory_a"].shape[0]),
+            trajectory_b_positions=torch.linspace(0.0, 1.0, sample["trajectory_b"].shape[0]),
+        )[1]
+        for sample in dataset.samples
+    ]
+
+    assert torch.isfinite(torch.tensor(metrics["eval_loss"]))
+    for name in ("alignment_tcc", "alignment_progress_pearson"):
+        expected_mean = torch.stack([sample_metrics[name] for sample_metrics in expected]).mean()
+        assert metrics[f"eval_{name}"] == pytest.approx(float(expected_mean), rel=1e-5)
+    assert not any("dtw" in name for name in metrics)

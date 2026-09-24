@@ -560,6 +560,10 @@ class LossConfig:
         default=10,
         metadata={"help": "Number of discrete bins for progress when using discrete loss (default: 10)"},
     )
+    alignment_loss_type: str = field(
+        default="host",
+        metadata={"help": "Alignment loss: 'host' (Smooth-DTW + TCC) or 'tcc_only' (direct beta + TCC)"},
+    )
     alignment_softmax_temperature: float = field(default=0.1, metadata={"help": "HOST kappa temperature"})
     alignment_sdtw_temperature: float = field(default=1.0, metadata={"help": "Smooth-DTW soft-min temperature"})
     alignment_column_temperature: float = field(
