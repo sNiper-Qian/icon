@@ -21,6 +21,7 @@ from robometer.data.datasets.helpers import (
     convert_continuous_to_discrete_bins,
 )
 from robometer.data.dataset_types import Trajectory
+from robometer.data.datasets.raw_cache import RawVideoFrames
 from robometer.utils.logger import get_logger
 from robometer.data.dataset_category import is_preference_only_ds
 
@@ -619,7 +620,14 @@ class RBMBaseSampler:
             data = video_embeddings
         else:
             if isinstance(traj["frames"], str):
-                frames = load_frames_from_npz(traj["frames"])
+                if getattr(self.config, "dataset_backend", "processed") == "raw":
+                    frames = RawVideoFrames(
+                        traj["frames"],
+                        source_frame_count=traj["raw_num_frames"],
+                        frame_cap=self.config.raw_video_frame_cap,
+                    )
+                else:
+                    frames = load_frames_from_npz(traj["frames"])
             else:
                 frames = traj["frames"]
             data = frames

@@ -25,6 +25,7 @@ from transformers import AutoModel, AutoImageProcessor
 from PIL import Image
 
 from datasets import Dataset, DatasetDict, Video, load_dataset
+
 from robometer.utils.distributed import rank_0_print
 from robometer.utils.embedding_utils import compute_video_embeddings, compute_text_embeddings
 
@@ -102,6 +103,14 @@ class DataPreprocessConfig:
     )
     num_threads: int = field(default=36, metadata={"help": "Number of threads for dataset processing"})
     cache_dir: str = field(default="", metadata={"help": "Directory to store processed dataset caches"})
+    staging_cache_dir: str = field(
+        default="",
+        metadata={"help": "Optional local directory used while building each cache before publishing to cache_dir"},
+    )
+    defer_publish: bool = field(
+        default=False,
+        metadata={"help": "Leave completed caches in staging_cache_dir for a separate publisher"},
+    )
 
     # Embedding preprocessing parameters
     precompute_embeddings: bool = field(
@@ -181,25 +190,51 @@ class DatasetPreprocessor:
 
             # Create individual cache key
             cache_key = f"{dataset_path}/{subset}"
-            individual_cache_dir = os.path.join(self.config.cache_dir, cache_key.replace("/", "_").replace(":", "_"))
+            cache_name = cache_key.replace("/", "_").replace(":", "_")
+            individual_cache_dir = os.path.join(self.config.cache_dir, cache_name)
+            staging_root = self.config.staging_cache_dir.strip()
+            use_staging = bool(staging_root) and os.path.abspath(staging_root) != os.path.abspath(
+                self.config.cache_dir
+            )
+            working_cache_dir = os.path.join(staging_root, cache_name) if use_staging else individual_cache_dir
 
             # Only load caches that completed all save steps. A directory may exist after
             # an interrupted run even though the dataset or index files were never saved.
             if self._is_individual_cache_complete(individual_cache_dir) and not self.config.force_reprocess:
                 rank_0_print(f"    ✅ Cache already exists at {individual_cache_dir}, loading...")
+                if use_staging and os.path.exists(working_cache_dir):
+                    rank_0_print(f"    🧹 Removing stale staging cache at {working_cache_dir}")
+                    shutil.rmtree(working_cache_dir)
                 self._load_individual_cache(individual_cache_dir, cache_key)
                 continue
 
-            if os.path.exists(individual_cache_dir) and self.config.force_reprocess:
-                rank_0_print(f"    ♻️  Force reprocessing enabled, deleting {individual_cache_dir}")
-                shutil.rmtree(individual_cache_dir)
-            elif os.path.exists(individual_cache_dir):
-                rank_0_print(f"    ♻️  Incomplete cache found; preserving extracted frames in {individual_cache_dir}")
-                dataset_cache_dir = os.path.join(individual_cache_dir, "processed_dataset")
+            if self.config.force_reprocess:
+                for cache_dir in {individual_cache_dir, working_cache_dir}:
+                    if os.path.exists(cache_dir):
+                        rank_0_print(f"    ♻️  Force reprocessing enabled, deleting {cache_dir}")
+                        shutil.rmtree(cache_dir)
+            elif use_staging:
+                if self._is_individual_cache_complete(working_cache_dir):
+                    if self.config.defer_publish:
+                        rank_0_print(f"    ⏸️  Completed staged cache awaiting publisher at {working_cache_dir}")
+                        self._load_individual_cache(working_cache_dir, cache_key)
+                    else:
+                        rank_0_print(f"    📤 Publishing completed staged cache from {working_cache_dir}")
+                        self._publish_staged_cache(working_cache_dir, individual_cache_dir)
+                        self._load_individual_cache(individual_cache_dir, cache_key)
+                    continue
+                if os.path.exists(individual_cache_dir) and not os.path.exists(working_cache_dir):
+                    rank_0_print(f"    📥 Seeding local staging cache from {individual_cache_dir}")
+                    os.makedirs(os.path.dirname(working_cache_dir), exist_ok=True)
+                    shutil.copytree(individual_cache_dir, working_cache_dir)
+
+            if os.path.exists(working_cache_dir):
+                rank_0_print(f"    ♻️  Incomplete cache found; preserving extracted frames in {working_cache_dir}")
+                dataset_cache_dir = os.path.join(working_cache_dir, "processed_dataset")
                 if os.path.exists(dataset_cache_dir):
                     shutil.rmtree(dataset_cache_dir)
                 for filename in ("index_mappings.json", "dataset_info.json"):
-                    artifact_path = os.path.join(individual_cache_dir, filename)
+                    artifact_path = os.path.join(working_cache_dir, filename)
                     if os.path.exists(artifact_path):
                         os.remove(artifact_path)
 
@@ -218,14 +253,21 @@ class DatasetPreprocessor:
                 rank_0_print(f"    📥 Loaded {len(dataset)} trajectories from {dataset_path}/{subset}")
 
                 # Process this individual dataset
-                processed_dataset, indices = self._process_individual_dataset(dataset, individual_cache_dir, cache_key)
-
-                # Store processed dataset and indices
-                self.datasets[cache_key] = processed_dataset
-                self.dataset_indices[cache_key] = indices
+                processed_dataset, indices = self._process_individual_dataset(dataset, working_cache_dir, cache_key)
 
                 # Save individual cache
-                self._save_individual_cache(individual_cache_dir, processed_dataset, indices, dataset_path, subset)
+                self._save_individual_cache(working_cache_dir, processed_dataset, indices, dataset_path, subset)
+
+                if use_staging and not self.config.defer_publish:
+                    rank_0_print(f"    📤 Publishing completed cache to {individual_cache_dir}")
+                    self._publish_staged_cache(working_cache_dir, individual_cache_dir)
+                elif use_staging:
+                    rank_0_print(f"    ⏸️  Completed cache staged for background publication at {working_cache_dir}")
+
+                # Register the dataset only after every save and publication step
+                # succeeds, so failed publishes are not reported as available.
+                self.datasets[cache_key] = processed_dataset
+                self.dataset_indices[cache_key] = indices
 
                 rank_0_print(f"    ✅ Successfully processed and cached {dataset_path}")
 
@@ -618,48 +660,73 @@ class DatasetPreprocessor:
             frames_filename = f"trajectory_{example['id']}.npz"
             frames_filepath = os.path.join(frames_dir, frames_filename)
 
-            # An interrupted run may have finished extracting frames before saving
-            # processed_dataset and its index files. Reuse valid frame archives.
-            if not self.config.precompute_embeddings and os.path.isfile(frames_filepath):
+            embeddings_filename = f"trajectory_{idx:06d}_{example['id']}_embeddings.pt"
+            embeddings_filepath = os.path.join(embeddings_dir, embeddings_filename)
+            frames_array = None
+
+            # An interrupted run may have finished a trajectory before the dataset-level
+            # metadata was saved. Reuse its valid frame and embedding artifacts.
+            if os.path.isfile(frames_filepath):
                 try:
                     with np.load(frames_filepath) as existing_frames:
                         shape = tuple(int(value) for value in existing_frames["shape"])
-                    return idx, frames_filepath, shape, None, None, None
+                    if not self.config.precompute_embeddings:
+                        return idx, frames_filepath, shape, None, None, None
+
+                    if os.path.isfile(embeddings_filepath):
+                        embedding_data = torch.load(embeddings_filepath, map_location="cpu", weights_only=True)
+                        video_emb_shape = tuple(int(value) for value in embedding_data["video_shape"])
+                        text_emb_shape = tuple(int(value) for value in embedding_data["text_shape"])
+                        return (
+                            idx,
+                            frames_filepath,
+                            shape,
+                            embeddings_filepath,
+                            video_emb_shape,
+                            text_emb_shape,
+                        )
+
+                    # Frames are only decompressed when their matching embedding is
+                    # absent. Completed trajectories avoid an expensive cache scan.
+                    with np.load(frames_filepath) as existing_frames:
+                        frames_array = existing_frames["frames"]
                 except Exception:
                     # A write interrupted by a failed mount can leave a corrupt archive.
                     os.remove(frames_filepath)
+                    frames_array = None
 
-            # If the source is a path string, open with a lightweight reader
-            try:
-                # Try decord first (fastest for video decoding)
-                vr = decord.VideoReader(frames_src, num_threads=1)
-                total_frames = len(vr)
+            if frames_array is None:
+                # If the source is a path string, open with a lightweight reader
+                try:
+                    # Try decord first (fastest for video decoding)
+                    vr = decord.VideoReader(frames_src, num_threads=1)
+                    total_frames = len(vr)
 
-                # Sample frames efficiently
-                if total_frames <= self.config.max_frames_for_preprocessing:
-                    frame_indices = list(range(total_frames))
-                else:
-                    # Uniform sampling
-                    frame_indices = [
-                        int(i * total_frames / self.config.max_frames_for_preprocessing)
-                        for i in range(self.config.max_frames_for_preprocessing)
-                    ]
+                    # Sample frames efficiently
+                    if total_frames <= self.config.max_frames_for_preprocessing:
+                        frame_indices = list(range(total_frames))
+                    else:
+                        # Uniform sampling
+                        frame_indices = [
+                            int(i * total_frames / self.config.max_frames_for_preprocessing)
+                            for i in range(self.config.max_frames_for_preprocessing)
+                        ]
 
-                frames_array = vr.get_batch(frame_indices).asnumpy()
+                    frames_array = vr.get_batch(frame_indices).asnumpy()
 
-                del vr
+                    del vr
 
-            except Exception as e:
-                rank_0_print(f"Error in _process_one: {e}")
-                return idx, None, None, None, None, None
+                except Exception as e:
+                    rank_0_print(f"Error in _process_one: {e}")
+                    return idx, None, None, None, None, None
 
-            # Save frames as npz file
-            np.savez_compressed(
-                frames_filepath,
-                frames=frames_array,
-                shape=frames_array.shape,
-                num_frames=frames_array.shape[0] if len(frames_array.shape) > 0 else 0,
-            )
+                # Save frames as npz file
+                np.savez_compressed(
+                    frames_filepath,
+                    frames=frames_array,
+                    shape=frames_array.shape,
+                    num_frames=frames_array.shape[0] if len(frames_array.shape) > 0 else 0,
+                )
 
             # Process embeddings if enabled
             embeddings_filepath, video_emb_shape, text_emb_shape = self._process_embeddings_for_example(
@@ -695,21 +762,24 @@ class DatasetPreprocessor:
             if i in idx_to_data:
                 frames_path, shape, embeddings_path, video_emb_shape, text_emb_shape = idx_to_data[i]
                 ex = dict(ex)
-                ex["frames"] = frames_path
                 ex["frames_shape"] = shape
                 ex["num_frames"] = shape[0] if len(shape) > 0 else 0
                 ex["frames_processed"] = True
 
                 should_drop = filters.get(cache_key, lambda x: False)(ex)
                 if should_drop:
-                    # remove the frames_path and then continue processing others
+                    # Remove artifacts for filtered trajectories before continuing.
                     os.remove(frames_path)
+                    if embeddings_path is not None and os.path.exists(embeddings_path):
+                        os.remove(embeddings_path)
                     print(f"Removed frames_path {frames_path} for {ex['id']} because it was filtered out")
                     continue
 
+                ex["frames"] = self._published_artifact_path(frames_path, cache_dir, cache_key)
+
                 # Add embedding information if available
                 if embeddings_path is not None:
-                    ex["embeddings_path"] = embeddings_path
+                    ex["embeddings_path"] = self._published_artifact_path(embeddings_path, cache_dir, cache_key)
                     ex["video_embedding_shape"] = video_emb_shape
                     ex["text_embedding_shape"] = text_emb_shape
 
@@ -819,6 +889,103 @@ class DatasetPreprocessor:
             json.dump(dataset_info, f, indent=2)
 
         rank_0_print(f"Individual cache saved to {cache_dir}")
+
+    def _published_artifact_path(self, artifact_path: str, working_cache_dir: str, cache_key: str) -> str:
+        """Return the final cache path stored in dataset rows when local staging is enabled."""
+        staging_root = self.config.staging_cache_dir.strip()
+        if not staging_root or os.path.abspath(staging_root) == os.path.abspath(self.config.cache_dir):
+            return artifact_path
+
+        relative_path = os.path.relpath(artifact_path, working_cache_dir)
+        if relative_path == os.pardir or relative_path.startswith(os.pardir + os.sep):
+            raise ValueError(f"Artifact {artifact_path} is outside working cache {working_cache_dir}")
+
+        cache_name = cache_key.replace("/", "_").replace(":", "_")
+        return os.path.join(self.config.cache_dir, cache_name, relative_path)
+
+    def _publish_staged_cache(self, staging_cache_dir: str, final_cache_dir: str):
+        """Incrementally publish a completed local cache, committing metadata last."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not self._is_individual_cache_complete(staging_cache_dir):
+            raise ValueError(f"Cannot publish incomplete staged cache: {staging_cache_dir}")
+
+        os.makedirs(final_cache_dir, exist_ok=True)
+
+        # A cache is considered complete only when both metadata files and the
+        # processed dataset exist. Remove metadata first so an interrupted publish
+        # remains visibly incomplete and can be resumed from staging.
+        for filename in ("dataset_info.json", "index_mappings.json"):
+            destination = os.path.join(final_cache_dir, filename)
+            if os.path.exists(destination):
+                os.remove(destination)
+
+        def iter_artifacts():
+            for directory_name in ("frames", self.config.embeddings_cache_dir):
+                source_root = os.path.join(staging_cache_dir, directory_name)
+                if not os.path.isdir(source_root):
+                    continue
+                destination_root = os.path.join(final_cache_dir, directory_name)
+                for root, _, filenames in os.walk(source_root):
+                    relative_root = os.path.relpath(root, source_root)
+                    destination_dir = (
+                        destination_root
+                        if relative_root == os.curdir
+                        else os.path.join(destination_root, relative_root)
+                    )
+                    os.makedirs(destination_dir, exist_ok=True)
+                    for filename in filenames:
+                        yield os.path.join(root, filename), os.path.join(destination_dir, filename)
+
+        def copy_if_changed(paths):
+            source, destination = paths
+            source_size = os.path.getsize(source)
+            if os.path.isfile(destination) and os.path.getsize(destination) == source_size:
+                return
+            temporary = f"{destination}.publishing-{os.getpid()}"
+            try:
+                shutil.copy2(source, temporary)
+                os.replace(temporary, destination)
+            except Exception:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+                raise
+
+        worker_count = max(1, min(self.config.num_threads, 32))
+        temporary_dataset_dir = os.path.join(final_cache_dir, f".processed_dataset.publishing-{os.getpid()}")
+
+        try:
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                for _ in executor.map(copy_if_changed, iter_artifacts()):
+                    pass
+
+            if os.path.exists(temporary_dataset_dir):
+                shutil.rmtree(temporary_dataset_dir)
+            shutil.copytree(os.path.join(staging_cache_dir, "processed_dataset"), temporary_dataset_dir)
+
+            final_dataset_dir = os.path.join(final_cache_dir, "processed_dataset")
+            if os.path.exists(final_dataset_dir):
+                shutil.rmtree(final_dataset_dir)
+            os.replace(temporary_dataset_dir, final_dataset_dir)
+
+            # index_mappings is committed before dataset_info. dataset_info is the
+            # final completion marker used by _is_individual_cache_complete.
+            for filename in ("index_mappings.json", "dataset_info.json"):
+                source = os.path.join(staging_cache_dir, filename)
+                destination = os.path.join(final_cache_dir, filename)
+                temporary = f"{destination}.publishing-{os.getpid()}"
+                shutil.copy2(source, temporary)
+                os.replace(temporary, destination)
+
+            if not self._is_individual_cache_complete(final_cache_dir):
+                raise RuntimeError(f"Published cache verification failed: {final_cache_dir}")
+        except Exception:
+            if os.path.exists(temporary_dataset_dir):
+                shutil.rmtree(temporary_dataset_dir)
+            raise
+
+        shutil.rmtree(staging_cache_dir)
+        rank_0_print(f"    ✅ Published cache to {final_cache_dir}")
 
     def _get_config_hash(self) -> str:
         """Generate a hash of the relevant config parameters."""

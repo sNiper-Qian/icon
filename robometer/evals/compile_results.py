@@ -16,7 +16,7 @@ import cv2
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import average_precision_score
-from robometer.data.datasets.helpers import load_frames_from_npz
+from robometer.data.datasets.helpers import load_frames_from_path
 from robometer.evals.eval_metrics_utils import compute_pearson, compute_spearman, compute_kendall
 from robometer.evals.eval_viz_utils import create_combined_progress_success_plot
 from robometer.models.utils import convert_bins_to_continuous, convert_discrete_target_to_continuous
@@ -154,6 +154,7 @@ def run_reward_alignment_eval_per_trajectory(
     use_frame_steps: bool,
     train_success_head: bool,
     last_frame_only: bool = False,
+    video_frame_cap: int = 32,
 ) -> Tuple[Dict[str, Any], List, List, List]:
     """Run reward_alignment evaluation analysis and create plots for each trajectory.
 
@@ -402,7 +403,7 @@ def run_reward_alignment_eval_per_trajectory(
         # Load video frames if video path exists
         frames = None
         if video_path:
-            frames = load_frames_from_npz(video_path)
+            frames = load_frames_from_path(video_path, video_frame_cap=video_frame_cap)
             frames = frames.transpose(0, 3, 1, 2)
 
             # Resize frames to make them smaller for wandb table display

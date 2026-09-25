@@ -131,6 +131,27 @@ class PEFTConfig:
 class DataConfig:
     """Configuration for data loading and processing."""
 
+    dataset_backend: str = field(
+        default="processed",
+        metadata={"help": "Dataset storage backend: 'processed' NPZ caches or raw parquet/MP4 datasets"},
+    )
+    raw_dataset_path: str = field(
+        default="",
+        metadata={"help": "Raw dataset root; falls back to ROBOMETER_DATASET_PATH"},
+    )
+    raw_metadata_cache_dir: str = field(
+        default="",
+        metadata={"help": "Raw metadata/index cache root; falls back to ROBOMETER_RAW_METADATA_CACHE_PATH"},
+    )
+    raw_video_frame_cap: int = field(
+        default=32,
+        metadata={"help": "Uniform raw-video frame cap matching preprocessing's max_frames_for_preprocessing"},
+    )
+    raw_metadata_num_threads: int = field(
+        default=16,
+        metadata={"help": "Threads used to inspect video headers when first building a raw metadata cache"},
+    )
+
     # Dataset paths
     train_datasets: list[str] = field(
         default_factory=lambda: ["abraranwar/libero_rfm"], metadata={"help": "List of training dataset names"}
@@ -333,6 +354,18 @@ class DataConfig:
     )
 
     def __post_init__(self):
+        if self.dataset_backend not in {"processed", "raw"}:
+            raise ValueError(
+                f"dataset_backend must be either 'processed' or 'raw', got {self.dataset_backend!r}"
+            )
+        if self.raw_video_frame_cap < 1:
+            raise ValueError(f"raw_video_frame_cap must be at least 1, got {self.raw_video_frame_cap}")
+        if self.raw_metadata_num_threads < 1:
+            raise ValueError(
+                f"raw_metadata_num_threads must be at least 1, got {self.raw_metadata_num_threads}"
+            )
+        if self.dataset_backend == "raw" and self.load_embeddings:
+            raise ValueError("dataset_backend='raw' does not support precomputed embeddings")
         if self.conditioning_mode not in {"language", "language_context"}:
             raise ValueError(
                 "conditioning_mode must be either 'language' or 'language_context', "

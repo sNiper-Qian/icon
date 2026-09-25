@@ -356,6 +356,18 @@ If you prefer not to use the processed datasets:
 export ROBOMETER_DATASET_PATH=/path/to/your/robometer_dataset
 ./scripts/download_data.sh
 
+# Train directly from parquet metadata and MP4 files. Metadata/video-length
+# indices are cached once; decoded frame arrays are not materialized on disk.
+export ROBOMETER_RAW_METADATA_CACHE_PATH=/path/to/raw_metadata_cache
+uv run python train.py data.dataset_backend=raw \
+  data.train_datasets=[rbm-1m-id] data.eval_datasets=[rbm-1m-ood]
+```
+
+Alternatively, create the expanded NPZ frame caches before training:
+
+```bash
+export ROBOMETER_DATASET_PATH=/path/to/your/robometer_dataset
+
 # Preprocess
 uv run python -m robometer.data.scripts.preprocess_datasets --config robometer/configs/preprocess.yaml
 export ROBOMETER_PROCESSED_DATASETS_PATH=/path/to/save/processed_datasets

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export ROBOMETER_PROCESSED_DATASETS_PATH="${PWD}/libero_processed_datasets"
-CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
+export ROBOMETER_DATASET_PATH=/data/robometer_raw_datasets
+export ROBOMETER_RAW_METADATA_CACHE_PATH=/data/robometer_raw_metadata_cache
+CUDA_VISIBLE_DEVICES=1 accelerate launch \
     --config_file robometer/configs/distributed/ddp.yaml \
-    --num_processes 2 \
+    --num_processes 1 \
     train.py \
     trainer_cls=alignment \
     model.base_model_id=Qwen/Qwen3-VL-4B-Instruct \
@@ -29,9 +30,10 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
     data.alignment_frame_jitter=0.15 \
     data.alignment_image_augmentation=true \
     data.min_frames_per_trajectory=1 \
+    data.dataset_backend=raw \
     'data.train_datasets=[libero_pi0]' \
     'data.eval_datasets=[libero_pi0]' \
-    training.per_device_train_batch_size=32 \
+    training.per_device_train_batch_size=64 \
     training.gradient_accumulation_steps=1 \
     training.gradient_checkpointing=true \
     training.learning_rate=2.5e-5 \
@@ -45,10 +47,11 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
     training.do_eval=true \
     training.save_strategy=steps \
     training.save_steps=500 \
-    training.overwrite_output_dir=true \
-    training.exp_name=libero_host_alignment \
+    training.overwrite_output_dir=false \
+    training.exp_name=libero_host_alignment_raw_data \
     'custom_eval.eval_types=[]' \
     'logging.save_best.metric_names=[eval_loss]' \
     'logging.save_best.greater_is_better=[false]' \
     'logging.log_to=[wandb]' \
-    logging.wandb_project=robometer-alignment
+    logging.wandb_project=robometer-alignment \
+    "$@"

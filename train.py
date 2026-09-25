@@ -244,7 +244,7 @@ def train(cfg: ExperimentConfig):
     # Use the shared utilities for batch collator and dataset
 
     if is_rank_0():
-        show_available_datasets()
+        show_available_datasets(cfg.data)
 
     banner("Resolving dataset keys")
     cfg.data.train_datasets = resolve_dataset_keys(cfg.data.train_datasets, split="train")

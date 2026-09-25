@@ -1,9 +1,11 @@
 from math import e, floor, ceil
+from pathlib import Path
 from typing import List, Dict, Tuple, Optional, Union, Any
 import os
 import random
 from enum import Enum
 
+import decord
 import numpy as np
 import json
 import torch
@@ -189,6 +191,39 @@ def load_frames_from_npz(npz_filepath: str) -> np.ndarray:
     except Exception as e:
         rank_0_print(f"Error loading frames from {npz_filepath}: {e}")
         raise RuntimeError(f"Failed to load frames from {npz_filepath}: {e}")
+
+
+def load_frames_from_path(filepath: str, video_frame_cap: int = 32) -> np.ndarray:
+    """Load a processed NPZ archive or a raw video into a frame array.
+
+    Raw videos use the same uniform cap as dataset preprocessing and
+    ``RawVideoFrames``, keeping evaluation visualizations aligned with the
+    frame sequence used by training.
+    """
+    if not filepath:
+        raise ValueError("filepath is None or empty")
+    if video_frame_cap < 1:
+        raise ValueError(f"video_frame_cap must be positive, got {video_frame_cap}")
+    if Path(filepath).suffix.lower() == ".npz":
+        return load_frames_from_npz(filepath)
+    if not os.path.exists(filepath):
+        raise ValueError(f"Frame source not found: {filepath}")
+
+    try:
+        reader = decord.VideoReader(filepath, num_threads=1)
+        total_frames = len(reader)
+        if total_frames < 1:
+            raise ValueError("video contains no frames")
+        if total_frames <= video_frame_cap:
+            frame_indices = list(range(total_frames))
+        else:
+            frame_indices = [int(index * total_frames / video_frame_cap) for index in range(video_frame_cap)]
+        frames = reader.get_batch(frame_indices).asnumpy()
+        del reader
+        return frames
+    except Exception as e:
+        rank_0_print(f"Error loading frames from {filepath}: {e}")
+        raise RuntimeError(f"Failed to load frames from {filepath}: {e}") from e
 
 
 def load_embeddings_from_path(embeddings_path: str) -> torch.Tensor:
@@ -685,8 +720,18 @@ def create_trajectory_from_dict(traj_dict: Dict[str, Any], overrides: Optional[D
     return Trajectory.model_validate(traj_data)
 
 
-def show_available_datasets():
+def show_available_datasets(config=None):
     """Show which datasets are available in the cache."""
+    if config is not None and getattr(config, "dataset_backend", "processed") == "raw":
+        raw_root = getattr(config, "raw_dataset_path", "") or os.environ.get("ROBOMETER_DATASET_PATH", "")
+        if not raw_root:
+            raise ValueError("Raw dataset backend requires data.raw_dataset_path or ROBOMETER_DATASET_PATH")
+        print("=" * 100)
+        print(f"Raw dataset backend: {os.path.abspath(os.path.expanduser(raw_root))}")
+        print("Metadata and index caches will be created lazily for configured datasets.")
+        print("=" * 100)
+        return
+
     # The preprocessing script now creates individual cache directories for each dataset/subset pair
     cache_dir = os.environ.get("ROBOMETER_PROCESSED_DATASETS_PATH", "")
     if not cache_dir:

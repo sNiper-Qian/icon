@@ -10,6 +10,7 @@ from datasets import Dataset, concatenate_datasets
 from robometer.configs.experiment_configs import DataConfig
 from robometer.data.datasets.helpers import load_dataset_success_percent
 from robometer.data.dataset_category import DATASET_MAP, DATA_SOURCE_CATEGORY, get_paired_ds
+from robometer.data.datasets.raw_cache import load_raw_dataset_cache
 from robometer.utils.distributed import banner
 from robometer.utils.logger import get_logger
 
@@ -250,13 +251,16 @@ class BaseDataset(torch.utils.data.Dataset):
         return sample.model_copy(update={"context_trajectory": context_trajectory})
 
     def _load_all_datasets(self) -> Tuple[Dataset, Dict[str, Any]]:
-        """Load trajectory dataset using preprocessed index-based cache.
+        """Load trajectory data using the configured storage backend.
 
         Returns:
             tuple: (dataset, combined_indices)
                 - dataset: The loaded and concatenated dataset
                 - combined_indices: Dictionary of combined indices
         """
+        if getattr(self.config, "dataset_backend", "processed") == "raw":
+            return self._load_raw_datasets()
+
         cache_dir = os.environ.get("ROBOMETER_PROCESSED_DATASETS_PATH", "")
         if not cache_dir:
             raise ValueError(
@@ -283,6 +287,37 @@ class BaseDataset(torch.utils.data.Dataset):
                 "uv run scripts/preprocess_datasets.py\n"
                 "This will create the necessary index-based cache for efficient data loading."
             )
+
+    def _load_raw_datasets(self) -> Tuple[Dataset, Dict[str, Any]]:
+        """Load raw parquet metadata and cached indices while leaving frames in MP4 files."""
+        raw_root = getattr(self.config, "raw_dataset_path", "") or os.environ.get("ROBOMETER_DATASET_PATH", "")
+        if not raw_root:
+            raise ValueError("Raw dataset backend requires data.raw_dataset_path or ROBOMETER_DATASET_PATH")
+        metadata_cache_root = getattr(self.config, "raw_metadata_cache_dir", "") or os.environ.get(
+            "ROBOMETER_RAW_METADATA_CACHE_PATH", ""
+        )
+        if not metadata_cache_root:
+            metadata_cache_root = os.path.join(raw_root, ".robometer_metadata_cache")
+
+        loaded_datasets = []
+        dataset_indices_list = []
+        for dataset_key in self.datasets:
+            dataset, indices = load_raw_dataset_cache(
+                dataset_key=dataset_key,
+                raw_root=raw_root,
+                metadata_cache_root=metadata_cache_root,
+                frame_cap=self.config.raw_video_frame_cap,
+                num_threads=self.config.raw_metadata_num_threads,
+            )
+            loaded_datasets.append(dataset)
+            dataset_indices_list.append(indices)
+
+        if not loaded_datasets:
+            raise RuntimeError(f"No raw datasets were loaded for: {self.datasets}")
+        dataset = loaded_datasets[0] if len(loaded_datasets) == 1 else concatenate_datasets(loaded_datasets)
+        combined_indices = self._build_indices(loaded_datasets, dataset_indices_list, dataset["is_robot"])
+        logger.info(f"Loaded {len(dataset)} raw trajectories from {len(loaded_datasets)} metadata/index caches")
+        return dataset, combined_indices
 
     def _get_available_datasets(self, cache_dir: str) -> Tuple[List[Tuple[str, str]], List[str]]:
         """Check which datasets are available in the cache.

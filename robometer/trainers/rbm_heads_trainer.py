@@ -940,6 +940,7 @@ class RBMHeadsTrainer(Trainer):
                 use_frame_steps=self.config.custom_eval.use_frame_steps,
                 train_success_head=self.config.model.train_success_head,
                 last_frame_only=False,
+                video_frame_cap=self.config.data.raw_video_frame_cap,
             )
             # log_memory_usage(f"After compute_eval_metrics (reward_alignment)")
 

@@ -65,6 +65,12 @@ peft:
 # Data Configuration
 # =====================================================================================
 data:
+  dataset_backend: processed  # "processed" NPZ caches or raw parquet/MP4 datasets
+  raw_dataset_path: ""  # Falls back to ROBOMETER_DATASET_PATH
+  raw_metadata_cache_dir: ""  # Falls back to ROBOMETER_RAW_METADATA_CACHE_PATH
+  raw_video_frame_cap: 32  # Match preprocessing's max_frames_for_preprocessing
+  raw_metadata_num_threads: 16
+
   # Dataset paths and sources
   train_datasets: 
     - mw
