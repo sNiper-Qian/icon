@@ -16,12 +16,27 @@ import decord
 import numpy as np
 from tqdm import tqdm
 
-from datasets import Dataset, load_dataset
+from datasets import Dataset, Value, load_dataset
 from robometer.utils.logger import get_logger
 
 logger = get_logger()
 
 RAW_CACHE_VERSION = 1
+
+# Preserve public/processed-cache dataset keys when a downloaded raw repository
+# was renamed. Values are (<repository directory>, <subset directory>).
+RAW_DATASET_LOCATION_ALIASES: dict[str, tuple[str, str]] = {
+    "jesbu1_rfm_new_mit_franka_rfm_rfm_new_mit_franka_rfm": (
+        "rfm_new_mit_franka_rfm_nowrist",
+        "rfm_new_mit_franka_rfm_nowrist",
+    ),
+}
+
+RAW_OPTIONAL_METADATA_FEATURES = {
+    "partial_success": Value("float32"),
+    "preference_group_id": Value("string"),
+    "preference_rank": Value("int32"),
+}
 
 
 @dataclass(frozen=True)
@@ -50,8 +65,19 @@ def resolve_raw_dataset_location(dataset_key: str, raw_root: str | Path) -> RawD
     if not root.is_dir():
         raise ValueError(f"Raw dataset root does not exist or is not a directory: {root}")
 
-    matches: list[tuple[int, Path, Path, tuple[Path, ...]]] = []
     normalized_key = dataset_key.replace(":", "_").replace("/", "_")
+    alias = RAW_DATASET_LOCATION_ALIASES.get(normalized_key)
+    if alias is not None:
+        repository_dir = root / alias[0]
+        subset_dir = repository_dir / alias[1]
+        parquet_files = tuple(sorted(subset_dir.glob("*.parquet")))
+        if not parquet_files:
+            raise ValueError(
+                f"Raw dataset alias for {dataset_key!r} expected parquet files below {subset_dir}"
+            )
+        return RawDatasetLocation(dataset_key, repository_dir, subset_dir, parquet_files)
+
+    matches: list[tuple[int, Path, Path, tuple[Path, ...]]] = []
     for repository_dir, subset_dir, parquet_files in _raw_dataset_candidates(root):
         suffix = f"{repository_dir.name}_{subset_dir.name}"
         if normalized_key == suffix or normalized_key.endswith(f"_{suffix}") or normalized_key == subset_dir.name:
@@ -218,6 +244,17 @@ def _build_index_mappings(dataset: Dataset) -> dict[str, Any]:
     return mappings
 
 
+def _normalize_raw_metadata_schema(dataset: Dataset) -> Dataset:
+    """Cast optional metadata columns to one schema across raw repositories."""
+    normalized_features = dataset.features.copy()
+    needs_cast = False
+    for column_name, target_feature in RAW_OPTIONAL_METADATA_FEATURES.items():
+        if column_name in dataset.column_names and dataset.features[column_name] != target_feature:
+            normalized_features[column_name] = target_feature
+            needs_cast = True
+    return dataset.cast(normalized_features) if needs_cast else dataset
+
+
 def _build_raw_metadata_cache(
     location: RawDatasetLocation,
     temporary_cache_dir: Path,
@@ -278,6 +315,7 @@ def _build_raw_metadata_cache(
     dataset = dataset.add_column("num_frames", [min(frame_count, frame_cap) for frame_count in valid_frame_counts])
     dataset = dataset.add_column("frames_processed", [True] * len(dataset))
     dataset = dataset.add_column("raw_num_frames", valid_frame_counts)
+    dataset = _normalize_raw_metadata_schema(dataset)
 
     temporary_cache_dir.mkdir(parents=True)
     dataset.save_to_disk(str(temporary_cache_dir / "metadata_dataset"))
@@ -322,5 +360,6 @@ def load_raw_dataset_cache(
             logger.info(f"Loading raw metadata/index cache for {dataset_key} from {cache_dir}")
 
     dataset = Dataset.load_from_disk(str(cache_dir / "metadata_dataset"), keep_in_memory=False)
+    dataset = _normalize_raw_metadata_schema(dataset)
     mappings = json.loads((cache_dir / "index_mappings.json").read_text())
     return dataset, mappings

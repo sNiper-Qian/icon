@@ -3,9 +3,9 @@ set -euo pipefail
 
 export ROBOMETER_DATASET_PATH=/data/robometer_raw_datasets
 export ROBOMETER_RAW_METADATA_CACHE_PATH=/data/robometer_raw_metadata_cache
-CUDA_VISIBLE_DEVICES=1 accelerate launch \
+CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
     --config_file robometer/configs/distributed/ddp.yaml \
-    --num_processes 1 \
+    --num_processes 2 \
     train.py \
     trainer_cls=alignment \
     model.base_model_id=Qwen/Qwen3-VL-4B-Instruct \
@@ -28,29 +28,30 @@ CUDA_VISIBLE_DEVICES=1 accelerate launch \
     data.alignment_min_frames=16 \
     data.alignment_max_frames=32 \
     data.alignment_frame_jitter=0.15 \
-    data.alignment_image_augmentation=true \
+    data.alignment_image_augmentation=false \
     data.min_frames_per_trajectory=1 \
     data.dataset_backend=raw \
-    'data.train_datasets=[libero_pi0]' \
-    'data.eval_datasets=[libero_pi0]' \
-    training.per_device_train_batch_size=64 \
+    'data.train_datasets=[rbm-1m-id]' \
+    'data.eval_datasets=[rbm-1m-ood]' \
+    training.per_device_train_batch_size=32 \
+    training.per_device_eval_batch_size=32 \
     training.gradient_accumulation_steps=1 \
-    training.gradient_checkpointing=true \
+    training.gradient_checkpointing=false \
     training.learning_rate=2.5e-5 \
     training.weight_decay=0.05 \
     training.warmup_ratio=0.1 \
     training.lr_scheduler_type=cosine \
     training.max_grad_norm=3.0 \
-    training.max_steps=2000 \
+    training.max_steps=15000 \
     training.evaluation_strategy=steps \
-    training.eval_steps=250 \
+    training.eval_steps=10 \
     training.do_eval=true \
     training.save_strategy=steps \
-    training.save_steps=500 \
+    training.save_steps=10 \
     training.overwrite_output_dir=false \
-    training.exp_name=libero_host_alignment_raw_data \
+    training.exp_name=rgb_1m_host_alignment_raw_data \
     'custom_eval.eval_types=[]' \
-    'logging.save_best.metric_names=[eval_loss]' \
+    'logging.save_best.metric_names=[eval_rbm_1m_id_loss]' \
     'logging.save_best.greater_is_better=[false]' \
     'logging.log_to=[wandb]' \
     logging.wandb_project=robometer-alignment \

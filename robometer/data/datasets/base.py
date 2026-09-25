@@ -3,6 +3,7 @@ import collections
 import json
 import os
 import random
+import re
 from typing import Any, Dict, List, Tuple, Set, Optional, Union
 import torch
 
@@ -82,6 +83,21 @@ def resolve_dataset_keys(
                 seen.add(item)
                 deduplicated_datasets.append(item)
     return deduplicated_datasets
+
+
+def resolve_dataset_key_groups(dataset_keys: List[str], split: str) -> Dict[str, List[str]]:
+    """Resolve aliases independently for separately reported evaluation datasets."""
+    groups = {}
+    for dataset_key in dataset_keys:
+        if not isinstance(dataset_key, str):
+            raise ValueError(f"Separate evaluation dataset keys must be strings, got {dataset_key!r}")
+        group_name = re.sub(r"[^A-Za-z0-9]+", "_", dataset_key).strip("_").lower()
+        if not group_name:
+            raise ValueError(f"Could not derive an evaluation metric prefix from {dataset_key!r}")
+        if group_name in groups:
+            raise ValueError(f"Duplicate evaluation dataset metric prefix {group_name!r}")
+        groups[group_name] = flatten_dataset_paths(resolve_dataset_keys([dataset_key], split=split))
+    return groups
 
 
 class BaseDataset(torch.utils.data.Dataset):

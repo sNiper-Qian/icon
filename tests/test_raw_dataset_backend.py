@@ -2,7 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from datasets import Dataset
+from datasets import Dataset, Value, concatenate_datasets
 
 from robometer.data.datasets import raw_cache
 from robometer.data.datasets.raw_cache import RawVideoFrames, load_raw_dataset_cache, resolve_raw_dataset_location
@@ -40,6 +40,50 @@ def test_resolve_raw_dataset_location_accepts_processed_cache_key(tmp_path):
     assert location.repository_dir.name == "libero_rfm"
     assert location.subset_dir.name == "libero256_10"
     assert len(location.parquet_files) == 1
+
+
+def test_raw_optional_metadata_schema_is_normalized_for_concatenation():
+    integer_metadata = Dataset.from_dict(
+        {
+            "partial_success": [1],
+            "preference_group_id": [None],
+            "preference_rank": [None],
+        }
+    )
+    float_metadata = Dataset.from_dict(
+        {
+            "partial_success": [0.5],
+            "preference_group_id": ["group-1"],
+            "preference_rank": [2],
+        }
+    )
+
+    normalized = [
+        raw_cache._normalize_raw_metadata_schema(dataset)
+        for dataset in (integer_metadata, float_metadata)
+    ]
+    combined = concatenate_datasets(normalized)
+
+    assert combined.features["partial_success"] == Value("float32")
+    assert combined.features["preference_group_id"] == Value("string")
+    assert combined.features["preference_rank"] == Value("int32")
+    assert combined["partial_success"] == [1.0, 0.5]
+
+
+def test_resolve_raw_dataset_location_supports_renamed_repository_alias(tmp_path):
+    repository = tmp_path / "rfm_new_mit_franka_rfm_nowrist"
+    subset = repository / "rfm_new_mit_franka_rfm_nowrist"
+    subset.mkdir(parents=True)
+    Dataset.from_dict({"id": ["trajectory-0"]}).to_parquet(subset / "train.parquet")
+
+    location = resolve_raw_dataset_location(
+        "jesbu1_rfm_new_mit_franka_rfm_rfm_new_mit_franka_rfm",
+        tmp_path,
+    )
+
+    assert location.repository_dir == repository
+    assert location.subset_dir == subset
+    assert location.parquet_files == (subset / "train.parquet",)
 
 
 def test_raw_metadata_and_indices_are_cached(monkeypatch, tmp_path):

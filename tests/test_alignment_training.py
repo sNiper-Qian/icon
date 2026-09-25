@@ -619,6 +619,46 @@ def test_alignment_trainer_evaluation_reports_dataset_dtw_and_tcc(tmp_path):
         assert metrics[f"eval_{name}"] == pytest.approx(float(expected_mean), rel=1e-5)
 
 
+def test_alignment_trainer_reports_separate_named_evaluation_datasets(tmp_path):
+    from robometer.trainers.alignment_trainer import AlignmentTrainer
+
+    loss_config = AlignmentLossConfig()
+    config = SimpleNamespace(
+        loss=SimpleNamespace(
+            alignment_softmax_temperature=loss_config.softmax_temperature,
+            alignment_sdtw_temperature=loss_config.sdtw_temperature,
+            alignment_column_temperature=loss_config.column_temperature,
+            alignment_variance_weight=loss_config.variance_weight,
+            alignment_label_smoothing=loss_config.label_smoothing,
+            alignment_dtw_weight=loss_config.dtw_weight,
+            alignment_variance_epsilon=loss_config.variance_epsilon,
+        )
+    )
+    datasets = {
+        "rbm_1m_id": _AlignmentEvalDataset(),
+        "rbm_1m_ood": _AlignmentEvalDataset(),
+    }
+    trainer = AlignmentTrainer(
+        model=_AlignmentEvalModel(),
+        args=TrainingArguments(
+            output_dir=str(tmp_path),
+            per_device_eval_batch_size=2,
+            report_to=[],
+            remove_unused_columns=False,
+            use_cpu=True,
+        ),
+        eval_dataset=datasets,
+        data_collator=_alignment_eval_collator,
+        config=config,
+    )
+
+    metrics = trainer.evaluate()
+
+    for split in datasets:
+        for name in ("loss", "alignment_dtw", "alignment_tcc", "alignment_progress_pearson"):
+            assert torch.isfinite(torch.tensor(metrics[f"eval_{split}_{name}"]))
+
+
 def test_alignment_trainer_selects_tcc_only_and_omits_dtw_metrics(tmp_path):
     from robometer.trainers.alignment_trainer import AlignmentTrainer
 

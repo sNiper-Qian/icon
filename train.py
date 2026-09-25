@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+from copy import deepcopy
 from dataclasses import asdict
 
 import datasets
@@ -25,7 +26,7 @@ from robometer.configs.experiment_configs import (
     SaveBestConfig,
     TrainingConfig,
 )
-from robometer.data.datasets.base import resolve_dataset_keys
+from robometer.data.datasets.base import resolve_dataset_key_groups, resolve_dataset_keys
 from robometer.data.datasets.helpers import show_available_datasets
 from robometer.trainers import AlignmentTrainer, RBMHeadsTrainer, ReWiNDTrainer
 from robometer.utils.config_utils import convert_hydra_to_dataclass, display_config
@@ -247,6 +248,7 @@ def train(cfg: ExperimentConfig):
         show_available_datasets(cfg.data)
 
     banner("Resolving dataset keys")
+    requested_eval_dataset_keys = list(cfg.data.eval_datasets)
     cfg.data.train_datasets = resolve_dataset_keys(cfg.data.train_datasets, split="train")
     rank_0_info(f"Resolved train datasets: {cfg.data.train_datasets}")
 
@@ -280,9 +282,21 @@ def train(cfg: ExperimentConfig):
         else:
             dataset_kwargs = {}
 
-        eval_dataset = setup_dataset(cfg.data, is_eval=True, **dataset_kwargs)
-        num_eval_samples = len(eval_dataset)
-        rank_0_info(f"Evaluation dataset created with {num_eval_samples} samples")
+        if cfg.trainer_cls == "alignment" and len(requested_eval_dataset_keys) > 1:
+            eval_dataset = {}
+            eval_groups = resolve_dataset_key_groups(requested_eval_dataset_keys, split="eval")
+            for group_name, resolved_datasets in eval_groups.items():
+                group_config = deepcopy(cfg.data)
+                group_config.eval_datasets = resolved_datasets
+                group_dataset = setup_dataset(group_config, is_eval=True, **dataset_kwargs)
+                eval_dataset[group_name] = group_dataset
+                rank_0_info(
+                    f"Evaluation dataset {group_name!r} created with {len(group_dataset)} samples: "
+                    f"{resolved_datasets}"
+                )
+        else:
+            eval_dataset = setup_dataset(cfg.data, is_eval=True, **dataset_kwargs)
+            rank_0_info(f"Evaluation dataset created with {len(eval_dataset)} samples")
 
     banner("Setting up trainer", f"Trainer class: {cfg.trainer_cls}")
     trainer_cls = {
