@@ -25,6 +25,7 @@ from robometer.evals.compile_results import (
     run_policy_ranking_eval,
 )
 from robometer.models.utils import ModelOutput, convert_bins_to_continuous, convert_discrete_target_to_continuous
+from robometer.trainers.resume_scheduler import ResumeSchedulerRecoveryMixin
 from robometer.utils.distributed import banner, get_rank, is_rank_0, log_fsdp_diagnostics
 from robometer.utils.logger import Logger, get_logger, log_memory_usage
 from robometer.utils.metrics import compute_spearman_correlation
@@ -124,7 +125,7 @@ def reduce_metrics_with_accelerate(metrics: Dict[str, Any], accelerator, aggrega
     return result_metrics
 
 
-class RBMHeadsTrainer(Trainer):
+class RBMHeadsTrainer(ResumeSchedulerRecoveryMixin, Trainer):
     def __init__(self, config, *args, logger=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.config = config

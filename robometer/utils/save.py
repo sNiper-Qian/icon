@@ -64,6 +64,47 @@ def _save_training_random_state(trainer: Trainer, ckpt_dir: str) -> None:
             logger.warning(f"Could not save random state: {e}")
 
 
+def infer_checkpoint_step(checkpoint_dir: str) -> int:
+    """Infer the saved global step from a checkpoint directory name."""
+    checkpoint_name = Path(checkpoint_dir).name
+    match = re.search(r"(?:^|[_-])step[=-](\d+)(?:$|[_-])", checkpoint_name)
+    if match is None:
+        match = re.fullmatch(r"checkpoint-(\d+)", checkpoint_name)
+    if match is None:
+        raise ValueError(
+            f"Could not infer the scheduler step from checkpoint directory {checkpoint_name!r}. "
+            "Expected a name containing '_step=<number>' or 'checkpoint-<number>'."
+        )
+    return int(match.group(1))
+
+
+def validate_full_resume_checkpoint(checkpoint_dir: str) -> bool:
+    """Return whether a checkpoint can restore optimizer/scheduler progress.
+
+    ``trainer_state.json`` restores the displayed global step, but it does not
+    restore either Adam state or the LR scheduler.  Letting Transformers resume
+    from a model-only checkpoint therefore produces a split state where the
+    progress bar starts at the saved step while warmup starts again at zero.
+
+    An incomplete legacy checkpoint is still usable: the caller can initialize
+    a fresh optimizer and recover the scheduler phase from the checkpoint name.
+    """
+    checkpoint = Path(checkpoint_dir)
+    if not checkpoint.is_dir():
+        raise ValueError(f"Resume checkpoint directory does not exist: {checkpoint_dir}")
+
+    has_trainer_state = (checkpoint / "trainer_state.json").is_file()
+    has_scheduler = (checkpoint / "scheduler.pt").is_file()
+    has_optimizer = any(
+        (checkpoint / filename).is_file()
+        for filename in ("optimizer.pt", "optimizer.bin")
+    ) or any(path.is_dir() and "optimizer" in path.name for path in checkpoint.iterdir())
+
+    if not has_trainer_state:
+        raise ValueError(f"Resume checkpoint {checkpoint_dir!r} is missing trainer_state.json")
+    return has_optimizer and has_scheduler
+
+
 def _save_trainer_checkpoint_files(
     trainer: Trainer,
     args: TrainingArguments,
@@ -147,6 +188,17 @@ def _save_trainer_checkpoint_files(
             logger.info("Detected non-PEFT model - using standard save_model()")
         # FSDP state-dict collection is collective, so every rank must call save_model.
         trainer.save_model(ckpt_dir)
+
+    # Match Transformers' regular checkpoint semantics. In particular, saving
+    # trainer_state.json alone is insufficient: it restores global_step without
+    # restoring Adam momentum or the LR scheduler phase. These helpers are
+    # collective under FSDP, so all ranks must execute them.
+    if not getattr(args, "save_only_model", False):
+        trainer._save_optimizer_and_scheduler(ckpt_dir)
+        trainer._save_scaler(ckpt_dir)
+        trainer._save_rng_state(ckpt_dir)
+        if is_main_process:
+            logger.info(f"Saved optimizer, scheduler, scaler, and RNG state to {ckpt_dir}")
 
     if is_main_process and args.should_save:
         os.makedirs(args.output_dir, exist_ok=True)

@@ -12,6 +12,7 @@ from transformers import Trainer
 from robometer.data.datasets.alignment import alignment_frame_count_range
 from robometer.trainers.alignment_augmentation import BatchedAlignmentPatchAugmenter
 from robometer.trainers.alignment_losses import AlignmentLossConfig, host_alignment_loss
+from robometer.trainers.resume_scheduler import ResumeSchedulerRecoveryMixin
 from robometer.trainers.tcc_only_loss import TCCOnlyLoss
 
 
@@ -65,7 +66,7 @@ class AlignmentBatchFrameCountSampler(Sampler):
             yield int(dataset_index), sample_count_a, sample_count_b
 
 
-class AlignmentTrainer(Trainer):
+class AlignmentTrainer(ResumeSchedulerRecoveryMixin, Trainer):
     """Train only from independently encoded same-task trajectory pairs."""
 
     def __init__(self, *args, config, logger=None, **kwargs):

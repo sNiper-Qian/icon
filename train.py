@@ -4,6 +4,10 @@ import shutil
 from copy import deepcopy
 from dataclasses import asdict
 
+# Unsloth must patch Transformers and PEFT before either library is imported.
+import unsloth  # noqa: F401
+
+# isort: split
 import datasets
 import torch
 import torch.distributed as dist
@@ -31,12 +35,15 @@ from robometer.data.datasets.helpers import show_available_datasets
 from robometer.trainers import AlignmentTrainer, RBMHeadsTrainer, ReWiNDTrainer
 from robometer.utils.config_utils import convert_hydra_to_dataclass, display_config
 from robometer.utils.distributed import banner, is_rank_0
+from robometer.utils.fsdp_utils import normalize_fsdp_parameter_dtypes
 from robometer.utils.logger import Logger, rank_0_info
 from robometer.utils.save import (
     SaveBestCallback,
+    infer_checkpoint_step,
     resolve_checkpoint_path,
     save_final_checkpoint,
     update_cfg_with_pretrained_ckpt,
+    validate_full_resume_checkpoint,
 )
 from robometer.utils.setup_utils import (
     create_training_arguments,
@@ -51,7 +58,6 @@ from robometer.utils.timer import _timer
 
 datasets.logging.set_verbosity_error()
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-torch.autograd.set_detect_anomaly(True)
 
 # Register structured configs with Hydra
 cs = ConfigStore.instance()
@@ -72,6 +78,7 @@ torch.set_num_interop_threads(8)
 
 def train(cfg: ExperimentConfig):
     timing_raw = {}
+    torch.autograd.set_detect_anomaly(cfg.training.detect_anomaly)
 
     if cfg.trainer_cls == "alignment":
         if cfg.data.dataset_type != "alignment":
@@ -108,7 +115,24 @@ def train(cfg: ExperimentConfig):
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    checkpoint_to_load = cfg.training.load_from_checkpoint or cfg.training.resume_from_checkpoint
+    # Resolve and validate full resumes before loading the model or constructing
+    # the dataset. A model-only checkpoint must not silently restart warmup while
+    # retaining a non-zero Trainer global step.
+    resume_hub_token = cfg.logging.save_best.hub_token or os.environ.get("HF_TOKEN")
+    resume_path = (
+        resolve_checkpoint_path(cfg.training.resume_from_checkpoint, hub_token=resume_hub_token)
+        if cfg.training.resume_from_checkpoint
+        else None
+    )
+    incomplete_resume_step = None
+    if resume_path and not validate_full_resume_checkpoint(resume_path):
+        incomplete_resume_step = infer_checkpoint_step(resume_path)
+        rank_0_info(
+            f"Legacy checkpoint has no optimizer/scheduler state. The optimizer will start fresh and "
+            f"the LR scheduler will be recovered at step {incomplete_resume_step}."
+        )
+
+    checkpoint_to_load = cfg.training.load_from_checkpoint or resume_path
     if checkpoint_to_load:
         rank_0_info(f"Loading model from checkpoint: {checkpoint_to_load}")
     if cfg.training.reset_progress_token and cfg.training.resume_from_checkpoint:
@@ -160,6 +184,29 @@ def train(cfg: ExperimentConfig):
 
     if cfg.model.quantization:
         peft_rbm_model = prepare_model_for_kbit_training(peft_rbm_model)
+
+    # FSDP1 flattens each wrapped module into a single tensor and therefore
+    # cannot wrap mixed FP32/BF16 transformer blocks. Optimized loaders such as
+    # Unsloth may intentionally retain normalization weights in FP32. Normalize
+    # only FSDP-managed parameters here; Accelerate's ignored modules keep their
+    # original precision.
+    if os.environ.get("ACCELERATE_USE_FSDP", "").lower() == "true":
+        target_dtype = getattr(torch, cfg.model.torch_dtype, None)
+        if not isinstance(target_dtype, torch.dtype):
+            raise ValueError(f"Unknown model.torch_dtype for FSDP: {cfg.model.torch_dtype!r}")
+        converted_names, converted_numel = normalize_fsdp_parameter_dtypes(
+            peft_rbm_model,
+            target_dtype,
+            ignored_modules_pattern=os.environ.get("FSDP_IGNORED_MODULES"),
+        )
+        if converted_names:
+            preview = ", ".join(converted_names[:4])
+            if len(converted_names) > 4:
+                preview += f", ... (+{len(converted_names) - 4} more)"
+            rank_0_info(
+                f"Normalized {len(converted_names)} FSDP-managed parameters "
+                f"({converted_numel:,} elements) to {target_dtype}: {preview}"
+            )
 
     output_dir = os.path.join(cfg.training.output_dir, run_name)
 
@@ -324,6 +371,9 @@ def train(cfg: ExperimentConfig):
         callbacks=[save_callback],
     )
 
+    if incomplete_resume_step is not None:
+        trainer.set_incomplete_checkpoint_resume_step(incomplete_resume_step)
+
     # Set trainer reference in the callback so it can access trainer methods
     save_callback.setup_trainer_reference(trainer)
 
@@ -362,12 +412,6 @@ def train(cfg: ExperimentConfig):
     rank_0_info(f"Timing raw: {timing_raw}")
 
     # Full resume: restore optimizer state and step counter (load_from_checkpoint only loads weights at setup)
-    hub_token = (save_best_cfg.hub_token if save_best_cfg else None) or os.environ.get("HF_TOKEN")
-    resume_path = (
-        resolve_checkpoint_path(cfg.training.resume_from_checkpoint, hub_token=hub_token)
-        if cfg.training.resume_from_checkpoint
-        else None
-    )
     if resume_path:
         rank_0_info(f"Resuming training from checkpoint: {resume_path}")
     else:

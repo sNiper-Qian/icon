@@ -530,6 +530,10 @@ class TrainingConfig:
     bf16: bool = field(default=False)
     fp16: bool = field(default=True)
     remove_unused_columns: bool = field(default=False)
+    detect_anomaly: bool = field(
+        default=True,
+        metadata={"help": "Enable PyTorch autograd anomaly detection for debugging backward-pass failures"},
+    )
     gradient_checkpointing: bool = field(default=True)
     ddp_find_unused_parameters: bool = field(default=False)
     ddp_bucket_cap_mb: int = field(default=25)

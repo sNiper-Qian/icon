@@ -19,7 +19,8 @@ fsdp_config:
   fsdp_cpu_ram_efficient_loading: true
   fsdp_forward_prefetch: false
   # fsdp_transformer_layer_cls_to_wrap: "Qwen2_5_VLVisionBlock,Qwen2_5_VLDecoderLayer"
-  fsdp_transformer_layer_cls_to_wrap: "Qwen3VLVisionBlock,Qwen3VLTextDecoderLayer"
+  fsdp_transformer_layer_cls_to_wrap: "Qwen3VLTextDecoderLayer"
+  fsdp_ignored_modules: '^model[.]visual$'
   # fsdp_transformer_layer_cls_to_wrap: "Qwen3VLTextDecoderLayer"
   
   # Sharding strategy: FULL_SHARD is the most memory-efficient

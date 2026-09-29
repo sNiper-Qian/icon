@@ -721,6 +721,9 @@ class DatasetPreprocessor:
                     return idx, None, None, None, None, None
 
                 # Save frames as npz file
+                # Some datasets use slash-delimited trajectory IDs. Preserve that
+                # hierarchy while ensuring the nested artifact directory exists.
+                os.makedirs(os.path.dirname(frames_filepath), exist_ok=True)
                 np.savez_compressed(
                     frames_filepath,
                     frames=frames_array,

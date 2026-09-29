@@ -54,6 +54,33 @@ def build_datasets(cfg) -> dict[str, AlignmentDataset]:
     }
 
 
+def build_named_eval_datasets(cfg, specifications: list[str]) -> dict[str, AlignmentDataset]:
+    """Build explicitly named catalog evaluation splits.
+
+    Each specification has the form ``OUTPUT_NAME=DATASET_KEY``. Dataset keys
+    are resolved through their ``eval`` catalog entries, so e.g.
+    ``rbm_1m_id_heldout=rbm-1m-id`` cannot accidentally sample the training
+    sources associated with ``rbm-1m-id``.
+    """
+    datasets: dict[str, AlignmentDataset] = {}
+    for specification in specifications:
+        if "=" not in specification:
+            raise ValueError(
+                f"Invalid --eval-dataset {specification!r}; expected OUTPUT_NAME=DATASET_KEY"
+            )
+        output_name, dataset_key = (part.strip() for part in specification.split("=", 1))
+        if not output_name or not dataset_key:
+            raise ValueError(
+                f"Invalid --eval-dataset {specification!r}; expected non-empty OUTPUT_NAME=DATASET_KEY"
+            )
+        if output_name in datasets:
+            raise ValueError(f"Duplicate --eval-dataset output name: {output_name!r}")
+        split_cfg = copy.deepcopy(cfg.data)
+        split_cfg.eval_datasets = resolve_dataset_keys([dataset_key], split="eval")
+        datasets[output_name] = AlignmentDataset(split_cfg, is_evaluation=True)
+    return datasets
+
+
 def split_rows(rows: torch.Tensor, lengths: list[int]) -> list[torch.Tensor]:
     if rows.ndim != 2 or rows.shape[0] != sum(lengths):
         raise ValueError(f"Cannot split {tuple(rows.shape)} with trajectory lengths {lengths}")
@@ -87,7 +114,14 @@ def average_image_tokens(hidden_states: torch.Tensor, input_ids: torch.Tensor, i
     return (hidden_states * weights).sum(dim=1) / token_counts.unsqueeze(-1).to(hidden_states.dtype)
 
 
-def render_overview(path: Path, split: str, matrices: list[np.ndarray], source_label: str) -> None:
+def render_overview(
+    path: Path,
+    split: str,
+    matrices: list[np.ndarray],
+    source_label: str,
+    representation_label: str,
+    value_label: str,
+) -> None:
     columns = 10
     rows = int(np.ceil(len(matrices) / columns))
     vmin = min(float(matrix.min()) for matrix in matrices)
@@ -121,11 +155,8 @@ def render_overview(path: Path, split: str, matrices: list[np.ndarray], source_l
         ax.set_xticks([])
         ax.set_yticks([])
     if image is not None:
-        fig.colorbar(image, ax=axes.ravel().tolist(), label="cosine similarity", shrink=0.55)
-    fig.suptitle(
-        f"{split}: {source_label} mean image-token similarity (query B x reference A)",
-        fontsize=15,
-    )
+        fig.colorbar(image, ax=axes.ravel().tolist(), label=value_label, shrink=0.55)
+    fig.suptitle(f"{split}: {source_label} {representation_label} (query B x reference A)", fontsize=15)
     fig.savefig(path, dpi=160)
     plt.close(fig)
 
@@ -144,9 +175,37 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=2, help="Trajectory pairs per forward batch")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--representation",
+        choices=("mean-image-tokens", "alignment-token-pre-projection"),
+        default="mean-image-tokens",
+        help=(
+            "Frame representation to compare. alignment-token-pre-projection selects the final-layer "
+            "<|prog_token|> state before the alignment projection and model-side L2 normalization."
+        ),
+    )
+    parser.add_argument(
+        "--eval-dataset",
+        action="append",
+        default=[],
+        metavar="OUTPUT_NAME=DATASET_KEY",
+        help=(
+            "Evaluate a named dataset catalog key's eval split. Repeat for multiple splits. "
+            "When omitted, preserve the legacy train/unseen LIBERO split behavior."
+        ),
+    )
     args = parser.parse_args()
     if args.num_pairs < 1 or args.batch_size < 1:
         raise ValueError("--num-pairs and --batch-size must be positive")
+
+    # Sampling uses its own local RNG below. Seed model initialization as well:
+    # base Qwen does not contain RoboMeter's added <|prog_token|>, so its resized
+    # embedding must be reproducible for the pre-projection baseline.
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
 
     config_path = args.config.resolve()
     output = args.output.resolve()
@@ -154,9 +213,12 @@ def main() -> None:
     os.environ["ROBOMETER_PROCESSED_DATASETS_PATH"] = str(args.processed_datasets.resolve())
 
     cfg = load_config(config_path)
-    cfg.data.train_datasets = resolve_dataset_keys(cfg.data.train_datasets, split="train")
-    cfg.data.eval_datasets = resolve_dataset_keys(cfg.data.eval_datasets, split="eval")
-    datasets = build_datasets(cfg)
+    if args.eval_dataset:
+        datasets = build_named_eval_datasets(cfg, args.eval_dataset)
+    else:
+        cfg.data.train_datasets = resolve_dataset_keys(cfg.data.train_datasets, split="train")
+        cfg.data.eval_datasets = resolve_dataset_keys(cfg.data.eval_datasets, split="eval")
+        datasets = build_datasets(cfg)
 
     original_base_model_id = cfg.model.base_model_id
     checkpoint = args.checkpoint.resolve() if args.checkpoint else None
@@ -190,20 +252,32 @@ def main() -> None:
     collator = setup_batch_collator(processor, tokenizer, cfg, is_eval=True)
     image_token_id = int(processor.tokenizer.convert_tokens_to_ids("<|image_pad|>"))
 
+    representation_descriptions = {
+        "mean-image-tokens": "mean of final-layer hidden states at Qwen image-token positions for each frame",
+        "alignment-token-pre-projection": (
+            "final-layer <|prog_token|> hidden state for each frame before alignment projection and normalization"
+        ),
+    }
     manifest = {
         "base_model": original_base_model_id,
         "weights_source": weights_source,
         "finetuned_checkpoint_loaded": checkpoint is not None,
-        "representation": "mean of final-layer hidden states at Qwen image-token positions for each frame",
+        "representation": representation_descriptions[args.representation],
         "seed": args.seed,
+        "model_initialization_seed": args.seed,
+        "alignment_token_newly_initialized": (
+            checkpoint is None and args.representation == "alignment-token-pre-projection"
+        ),
+        "requested_eval_datasets": args.eval_dataset,
         "splits": {},
     }
     source_label = "fine-tuned Qwen" if checkpoint is not None else "base Qwen"
-    artifact_stem = (
-        "finetuned_qwen_mean_image_token_similarity"
-        if checkpoint is not None
-        else "base_qwen_mean_image_token_similarity"
-    )
+    source_stem = "finetuned_qwen" if checkpoint is not None else "base_qwen"
+    representation_stem = {
+        "mean-image-tokens": "mean_image_token_similarity",
+        "alignment-token-pre-projection": "alignment_token_pre_projection_similarity",
+    }[args.representation]
+    artifact_stem = f"{source_stem}_{representation_stem}"
     amp_enabled = device.type == "cuda"
 
     for split_offset, (split_name, dataset) in enumerate(datasets.items()):
@@ -212,6 +286,7 @@ def main() -> None:
         rng = random.Random(args.seed + 10_007 * (split_offset + 1))
         sample_indices = sorted(rng.sample(range(len(dataset)), args.num_pairs))
         matrices: list[np.ndarray] = []
+        raw_dot_matrices: list[np.ndarray] = []
         positions_a: list[np.ndarray] = []
         positions_b: list[np.ndarray] = []
         ids_a: list[str] = []
@@ -233,19 +308,38 @@ def main() -> None:
             ):
                 outputs = model.model(**model_inputs, output_hidden_states=True, return_dict=True)
                 hidden_states = outputs.hidden_states[-1]
-                frame_embeddings = average_image_tokens(
-                    hidden_states,
-                    model_inputs["input_ids"],
-                    image_token_id,
-                )
+                if args.representation == "mean-image-tokens":
+                    frame_embeddings = average_image_tokens(
+                        hidden_states,
+                        model_inputs["input_ids"],
+                        image_token_id,
+                    )
+                else:
+                    frame_embeddings = model.extract_progress_token_hidden_states(
+                        hidden_states,
+                        model_inputs["input_ids"],
+                    )
+                    if isinstance(frame_embeddings, list):
+                        if any(sequence.shape[0] != 1 for sequence in frame_embeddings):
+                            raise ValueError("Expected one alignment progress-token state per encoded frame")
+                        frame_embeddings = torch.cat(frame_embeddings, dim=0)
+                    if frame_embeddings.ndim != 2 or frame_embeddings.shape[0] != hidden_states.shape[0]:
+                        raise ValueError(
+                            "Alignment-token extraction must return one [hidden_dim] state per encoded frame; "
+                            f"got {tuple(frame_embeddings.shape)} for {hidden_states.shape[0]} frames"
+                        )
 
             lengths = [int(length) for length in batch["trajectory_lengths"].tolist()]
             sequences = split_rows(frame_embeddings.float(), lengths)
             position_sequences = split_rows(batch["trajectory_positions"].unsqueeze(-1), lengths)
             num_pairs = int(batch["num_pairs"])
             for pair_index in range(num_pairs):
-                trajectory_a = F.normalize(sequences[pair_index], p=2, dim=-1)
-                trajectory_b = F.normalize(sequences[num_pairs + pair_index], p=2, dim=-1)
+                raw_a = sequences[pair_index].float()
+                raw_b = sequences[num_pairs + pair_index].float()
+                if args.representation == "alignment-token-pre-projection":
+                    raw_dot_matrices.append((raw_b @ raw_a.transpose(0, 1)).cpu().numpy())
+                trajectory_a = F.normalize(raw_a, p=2, dim=-1)
+                trajectory_b = F.normalize(raw_b, p=2, dim=-1)
                 matrices.append((trajectory_b @ trajectory_a.transpose(0, 1)).cpu().numpy())
                 positions_a.append(position_sequences[pair_index].squeeze(-1).numpy())
                 positions_b.append(position_sequences[num_pairs + pair_index].squeeze(-1).numpy())
@@ -260,8 +354,7 @@ def main() -> None:
         lengths_a = np.asarray([len(values) for values in positions_a], dtype=np.int64)
         lengths_b = np.asarray([len(values) for values in positions_b], dtype=np.int64)
         npz_path = split_output / f"{artifact_stem}.npz"
-        np.savez_compressed(
-            npz_path,
+        artifact_arrays = dict(
             cosine_similarity_ba=pad_matrices(matrices),
             positions_a=pad_vectors(positions_a),
             positions_b=pad_vectors(positions_b),
@@ -272,8 +365,18 @@ def main() -> None:
             trajectory_ids_b=np.asarray(ids_b),
             tasks=np.asarray(tasks),
         )
+        if raw_dot_matrices:
+            artifact_arrays["raw_dot_similarity_ba"] = pad_matrices(raw_dot_matrices)
+        np.savez_compressed(npz_path, **artifact_arrays)
         plot_path = split_output / f"overview_{artifact_stem}.png"
-        render_overview(plot_path, split_name, matrices, source_label)
+        render_overview(
+            plot_path,
+            split_name,
+            matrices,
+            source_label,
+            representation_label=f"{args.representation} cosine similarity",
+            value_label="cosine similarity",
+        )
         manifest["splits"][split_name] = {
             "num_pairs": len(matrices),
             "npz": str(npz_path.relative_to(output)),
@@ -282,9 +385,25 @@ def main() -> None:
             "cosine_max": max(float(matrix.max()) for matrix in matrices),
             "cosine_mean": float(np.mean([matrix.mean() for matrix in matrices])),
         }
+        if raw_dot_matrices:
+            raw_plot_path = split_output / f"overview_raw_dot_{artifact_stem}.png"
+            render_overview(
+                raw_plot_path,
+                split_name,
+                raw_dot_matrices,
+                source_label,
+                representation_label=f"{args.representation} raw dot-product similarity",
+                value_label="raw dot product",
+            )
+            manifest["splits"][split_name].update({
+                "raw_dot_plot": str(raw_plot_path.relative_to(output)),
+                "raw_dot_min": min(float(matrix.min()) for matrix in raw_dot_matrices),
+                "raw_dot_max": max(float(matrix.max()) for matrix in raw_dot_matrices),
+                "raw_dot_mean": float(np.mean([matrix.mean() for matrix in raw_dot_matrices])),
+            })
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True))
 
-    print(f"Saved {source_label} image-token visualizations to {output}")
+    print(f"Saved {source_label} {args.representation} visualizations to {output}")
 
 
 if __name__ == "__main__":

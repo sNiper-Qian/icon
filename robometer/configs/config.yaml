@@ -181,7 +181,7 @@ custom_eval:
 training:  
   # Output and logging
   output_dir: "./logs"
-  overwrite_output_dir: true  # If true, overwrite output directory if it exists (works with accelerate/distributed training)
+  overwrite_output_dir: false  # If true, overwrite output directory if it exists (works with accelerate/distributed training)
   
   # Training parameters
   per_device_train_batch_size: 16
@@ -223,6 +223,7 @@ training:
   bf16: true
   fp16: false
   remove_unused_columns: false
+  detect_anomaly: true  # Expensive backward diagnostics; disable for normal training
   gradient_checkpointing: true  # Re-enabled since FSDP is handled by accelerate config
     
   # Distributed training settings

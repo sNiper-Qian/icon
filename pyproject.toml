@@ -70,6 +70,7 @@ dependencies = [
     "metaworld>=3.0.0",
     "loguru>=0.7.3",
     "xformers==0.0.32.post2",
+    "flash-attn==2.8.3.post1",
     "tensorboard",
     "requests",
     "hydra-core",
