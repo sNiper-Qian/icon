@@ -64,7 +64,7 @@ accelerate launch \
     'data.progress_strategy_ratio=[1,1,1,1]' \
     data.shuffle=true \
     data.seed=42 \
-    data.dataloader_num_workers=8 \
+    data.dataloader_num_workers=16 \
     data.dataloader_persistent_workers=true \
     data.dataloader_pin_memory=true \
     loss.progress_loss_type=discrete \
@@ -117,7 +117,7 @@ accelerate launch \
     custom_eval.pad_frames=true \
     'logging.save_best.metric_names=[eval_p_rank/kendall_last_utd_so101_clean_top,eval_p_rank/kendall_last_usc_xarm,eval_p_rank/kendall_last_usc_franka,eval_p_rank/kendall_last_rfm_new_mit_franka_nowrist,eval_p_rank/kendall_last_usc_trossen]' \
     'logging.save_best.greater_is_better=[true,true,true,true,true]' \
-    logging.save_best.keep_top_k=5 \
+    logging.save_best.keep_top_k=3 \
     logging.save_best.save_every=250 \
     'logging.log_to=[wandb]' \
     logging.wandb_project=robometer \

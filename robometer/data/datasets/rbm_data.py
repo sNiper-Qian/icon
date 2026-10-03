@@ -79,11 +79,22 @@ class RBMDataset(BaseDataset):
 
     def __getitem__(self, idx):
         """Create a data sample from the dataset."""
-        idx = idx % self.data_len
+        idx = int(idx)
+        if idx < 0:
+            idx += len(self)
+        if idx < 0 or idx >= len(self):
+            raise IndexError(idx)
+        with self._index_sampling_context(idx) as sample_seed:
+            sample = self._generate_sample_for_index(idx)
+        return self._attach_sample_identity(sample, idx, sample_seed)
+
+    def _generate_sample_for_index(self, idx):
+        """Generate one sample while the index-specific RNG context is active."""
+        dataset_idx = idx % self.data_len
         logger.trace(f"[RBMDataset] __getitem__: Starting for idx={idx}")
 
         # Get the item from the filtered dataset
-        item = self.dataset[idx]
+        item = self.dataset[dataset_idx]
         traj_id = item.get("id", "unknown")
         logger.trace(f"[RBMDataset] __getitem__: Got item with ID={traj_id}, calling _generate_sample_from_item")
 

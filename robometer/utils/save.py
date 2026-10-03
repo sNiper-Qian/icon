@@ -46,22 +46,102 @@ def _get_rbm_peft_target(model: Any) -> tuple[str | None, PeftModel | None]:
     return None, None
 
 
-def _save_training_random_state(trainer: Trainer, ckpt_dir: str) -> None:
-    """Save dataset random state when available."""
-    if hasattr(trainer, "train_dataset"):
-        try:
-            train_dataset = trainer.train_dataset
-            if hasattr(train_dataset, "dataset"):
-                train_dataset = train_dataset.dataset
+def _exact_resume_runtime_state(trainer: Trainer) -> dict[str, Any]:
+    """Describe settings that determine the shuffled data-stream position."""
+    args = trainer.args
+    scheduler_type = getattr(args.lr_scheduler_type, "value", args.lr_scheduler_type)
+    return {
+        "global_step": int(trainer.state.global_step),
+        "world_size": int(args.world_size),
+        "per_device_train_batch_size": int(args.per_device_train_batch_size),
+        # Unlike per_device_train_batch_size, this also catches single-process
+        # DataParallel changes in the number of visible GPUs.
+        "train_batch_size": int(args.train_batch_size),
+        "gradient_accumulation_steps": int(args.gradient_accumulation_steps),
+        "dataloader_drop_last": bool(args.dataloader_drop_last),
+        "group_by_length": bool(args.group_by_length),
+        "ignore_data_skip": bool(args.ignore_data_skip),
+        "seed": int(args.seed),
+        "data_seed": int(args.data_seed if args.data_seed is not None else args.seed),
+        # Lambda-based scheduler configuration is not fully represented in the
+        # scheduler state_dict, so it must also match for an exact continuation.
+        "max_steps": int(args.max_steps),
+        "num_train_epochs": float(args.num_train_epochs),
+        "lr_scheduler_type": str(scheduler_type),
+        "warmup_steps": int(args.warmup_steps),
+        "warmup_ratio": float(args.warmup_ratio),
+    }
 
-            if hasattr(train_dataset, "get_random_state"):
-                random_state = train_dataset.get_random_state()
-                random_state_file = os.path.join(ckpt_dir, "dataset_random_state.json")
-                with open(random_state_file, "w") as f:
-                    json.dump(random_state, f, indent=2)
-                logger.info(f"Saved dataset random state to {random_state_file}")
-        except Exception as e:
-            logger.warning(f"Could not save random state: {e}")
+
+def _save_exact_resume_state(trainer: Trainer, ckpt_dir: str) -> None:
+    """Save the deterministic dataset manifest and data-stream geometry."""
+    if hasattr(trainer, "train_dataset"):
+        train_dataset = trainer.train_dataset
+        if hasattr(train_dataset, "get_sampling_state"):
+            state = {
+                "format_version": 1,
+                "dataset": train_dataset.get_sampling_state(),
+                "runtime": _exact_resume_runtime_state(trainer),
+            }
+            state_file = os.path.join(ckpt_dir, "exact_resume_state.json")
+            with open(state_file, "w") as f:
+                json.dump(state, f, indent=2)
+            logger.info(f"Saved exact-resume sampling state to {state_file}")
+
+
+def restore_exact_resume_state(trainer: Trainer, checkpoint_dir: str) -> bool:
+    """Validate and restore index-sampling metadata from a new-format checkpoint.
+
+    The actual shuffled position is restored by Transformers from
+    ``trainer_state.json`` plus its per-rank RNG files. This manifest ensures
+    that replaying/skipping to that position has the same meaning.
+    """
+    state_file = Path(checkpoint_dir) / "exact_resume_state.json"
+    if not state_file.is_file():
+        return False
+
+    with state_file.open() as file:
+        state = json.load(file)
+    if state.get("format_version") != 1:
+        raise ValueError(f"Unsupported exact-resume state format in {state_file}")
+
+    train_dataset = trainer.train_dataset
+    if not hasattr(train_dataset, "set_sampling_state"):
+        raise ValueError(
+            f"Checkpoint {checkpoint_dir!r} contains index-sampling state, but "
+            f"{type(train_dataset).__name__} cannot validate it"
+        )
+    train_dataset.set_sampling_state(state["dataset"])
+
+    saved_runtime = state.get("runtime", {})
+    current_runtime = _exact_resume_runtime_state(trainer)
+    # global_step is still zero until Trainer loads trainer_state.json below.
+    current_runtime["global_step"] = saved_runtime.get("global_step")
+    mismatches = {
+        key: (saved_runtime.get(key), current_runtime.get(key))
+        for key in current_runtime
+        if saved_runtime.get(key) != current_runtime.get(key)
+    }
+    if mismatches:
+        details = ", ".join(
+            f"{key}: checkpoint={saved!r}, current={current!r}"
+            for key, (saved, current) in mismatches.items()
+        )
+        raise ValueError(f"Training geometry is incompatible with exact resume ({details})")
+
+    trainer_state_file = Path(checkpoint_dir) / "trainer_state.json"
+    with trainer_state_file.open() as file:
+        trainer_state = json.load(file)
+    if int(trainer_state.get("global_step", -1)) != int(saved_runtime["global_step"]):
+        raise ValueError(
+            f"global_step differs between {state_file.name} and {trainer_state_file.name}"
+        )
+
+    process_index = int(getattr(trainer.args, "process_index", 0))
+    rng_filename = "rng_state.pth" if int(trainer.args.world_size) == 1 else f"rng_state_{process_index}.pth"
+    if not (Path(checkpoint_dir) / rng_filename).is_file():
+        raise ValueError(f"Exact resume requires per-rank RNG state, but {rng_filename} is missing")
+    return True
 
 
 def infer_checkpoint_step(checkpoint_dir: str) -> int:
@@ -218,7 +298,7 @@ def _save_trainer_checkpoint_files(
         logger.info(f"📊 Saved metrics to {metrics_file}")
 
     if is_main_process:
-        _save_training_random_state(trainer, ckpt_dir)
+        _save_exact_resume_state(trainer, ckpt_dir)
     if dist.is_initialized():
         dist.barrier()
 
@@ -523,6 +603,13 @@ class SaveBestCallback(TrainerCallback):
     def setup_trainer_reference(self, trainer: Trainer):
         """Set the trainer reference for later use in callbacks"""
         self._trainer = trainer
+
+    def on_save(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
+        """Add exact-resume metadata to ordinary ``checkpoint-*`` saves."""
+        if self._trainer and self._is_main_process(self._trainer):
+            checkpoint_dir = os.path.join(args.output_dir, f"checkpoint-{state.global_step}")
+            _save_exact_resume_state(self._trainer, checkpoint_dir)
+        return control
 
     def _compute_averaged_score(self, metrics: dict) -> tuple[float, list[str]]:
         """

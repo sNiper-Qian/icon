@@ -41,6 +41,7 @@ from robometer.utils.save import (
     SaveBestCallback,
     infer_checkpoint_step,
     resolve_checkpoint_path,
+    restore_exact_resume_state,
     save_final_checkpoint,
     update_cfg_with_pretrained_ckpt,
     validate_full_resume_checkpoint,
@@ -210,7 +211,7 @@ def train(cfg: ExperimentConfig):
 
     output_dir = os.path.join(cfg.training.output_dir, run_name)
 
-    training_args = create_training_arguments(cfg.training, output_dir)
+    training_args = create_training_arguments(cfg.training, output_dir, data_seed=cfg.data.seed)
 
     # Handle output directory existence (works with accelerate/distributed training)
     overwrite_output_dir = getattr(cfg.training, "overwrite_output_dir", False)
@@ -417,24 +418,23 @@ def train(cfg: ExperimentConfig):
     else:
         rank_0_info("Training from step 0 (no resume)")
 
-    # Restore random state from checkpoint only when doing full resume
+    # Validate the index-based data stream before Trainer restores and skips to
+    # the saved global step. Worker-local RNG state is intentionally unnecessary.
     if resume_path and os.path.isdir(resume_path):
-        random_state_file = os.path.join(resume_path, "dataset_random_state.json")
-        if os.path.exists(random_state_file):
-            try:
-                with open(random_state_file) as f:
-                    random_state = json.load(f)
-                # Handle RepeatedDataset wrapper if present
-                train_dataset = train_dataset.dataset if hasattr(train_dataset, "dataset") else train_dataset
-                if hasattr(train_dataset, "set_random_state"):
-                    train_dataset.set_random_state(random_state)
-                    rank_0_info(f"Restored dataset random state from {random_state_file}")
-                else:
-                    rank_0_info("Dataset does not support random state restoration")
-            except Exception as e:
-                rank_0_info(f"Could not restore random state: {e}")
+        if restore_exact_resume_state(trainer, resume_path):
+            rank_0_info(f"Validated exact index-sampling resume state from {resume_path}")
         else:
-            rank_0_info("No dataset_random_state.json found in checkpoint, starting with fresh random state")
+            legacy_state_file = os.path.join(resume_path, "dataset_random_state.json")
+            if os.path.exists(legacy_state_file):
+                rank_0_info(
+                    "Legacy dataset RNG state cannot reproduce worker-prefetched samples with the new "
+                    "index sampler; model/optimizer resume is supported, but the data stream is not exact."
+                )
+            else:
+                rank_0_info(
+                    "No exact_resume_state.json found; model/optimizer resume is supported, "
+                    "but exact data-stream resume cannot be verified."
+                )
 
     if cfg.debug:
         rank_0_info("🐛 DEBUG MODE: eval_steps=2, custom_eval_steps=2, eval_subset_size=10")

@@ -146,6 +146,17 @@ class StrategyFirstDataset(BaseDataset):
             return self.max_samples
 
     def __getitem__(self, idx):
+        """Generate a deterministic sample from the requested dataset index."""
+        idx = int(idx)
+        if idx < 0:
+            idx += len(self)
+        if idx < 0 or idx >= len(self):
+            raise IndexError(idx)
+        with self._index_sampling_context(idx) as sample_seed:
+            sample = self._generate_sample_for_index(idx)
+        return self._attach_sample_identity(sample, idx, sample_seed)
+
+    def _generate_sample_for_index(self, idx):
         """Create a sample by selecting sample type, then strategy, then data source uniformly."""
         logger.trace(f"[StrategyFirstDataset] __getitem__: Starting for idx={idx}")
 

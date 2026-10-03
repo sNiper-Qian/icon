@@ -17,7 +17,15 @@ class ReWiNDBatchCollator(RBMBatchCollator):
             # Keep original order: chosen is always A (preference_label=1.0)
             preference_labels = np.ones(len(preference_samples), dtype=np.int32)
         else:
-            preference_labels = np.random.randint(0, 2, len(preference_samples))
+            preference_labels = np.asarray(
+                [
+                    self._sample_rng(sample, "preference-order").integers(0, 2)
+                    if sample.sample_seed is not None
+                    else np.random.randint(0, 2)
+                    for sample in preference_samples
+                ],
+                dtype=np.int32,
+            )
 
         if self.load_embeddings:
             # Use embeddings directly from trajectories (already loaded by dataset)

@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 import collections
+import hashlib
 import json
 import os
 import random
 import re
+from contextlib import contextmanager
+from dataclasses import asdict, is_dataclass
 from typing import Any, Dict, List, Tuple, Set, Optional, Union
 import torch
 
 from datasets import Dataset, concatenate_datasets
 from robometer.configs.experiment_configs import DataConfig
 from robometer.data.datasets.helpers import load_dataset_success_percent
-from robometer.data.dataset_category import DATASET_MAP, DATA_SOURCE_CATEGORY, get_paired_ds
+from robometer.data.dataset_category import (
+    DATASET_MAP,
+    DATA_SOURCE_CATEGORY,
+    PROCESSED_DATASET_CACHE_ALIASES,
+    get_paired_ds,
+)
 from robometer.data.datasets.raw_cache import load_raw_dataset_cache
+from robometer.data.index_sampling import INDEX_SAMPLING_VERSION, derive_index_seed, isolated_random_seed
 from robometer.utils.distributed import banner
 from robometer.utils.logger import get_logger
 
@@ -114,6 +123,8 @@ class BaseDataset(torch.utils.data.Dataset):
         """
         self.config = config
         self.is_evaluation = is_evaluation
+        self._index_sampling_seed = int(getattr(config, "seed", 42))
+        self._sampling_state_cache = None
         self._context_random = random.Random(getattr(config, "seed", 42) + 1)
 
         if is_evaluation and config.eval_datasets:
@@ -194,6 +205,84 @@ class BaseDataset(torch.utils.data.Dataset):
 
     def __len__(self):
         return len(self.dataset)
+
+    @contextmanager
+    def _index_sampling_context(self, index: int):
+        """Make every stochastic dataset decision deterministic for one index."""
+        index = int(index)
+        base_seed = getattr(self, "_index_sampling_seed", None)
+        if base_seed is None:
+            base_seed = getattr(getattr(self, "config", None), "seed", 42)
+        base_seed = int(base_seed)
+        sample_seed = derive_index_seed(base_seed, index)
+
+        local_rngs = {
+            "dataset": getattr(self, "_local_random", None),
+            "context": getattr(self, "_context_random", None),
+            "alignment": getattr(self, "_alignment_random", None),
+            "preference": getattr(getattr(self, "pref_sampler", None), "_local_random", None),
+            "progress": getattr(getattr(self, "progress_sampler", None), "_local_random", None),
+        }
+        for stream, rng in local_rngs.items():
+            if rng is not None:
+                rng.seed(derive_index_seed(sample_seed, 0, stream))
+
+        with isolated_random_seed(derive_index_seed(sample_seed, 0, "legacy-global")):
+            yield sample_seed
+
+    @staticmethod
+    def _attach_sample_identity(sample, index: int, sample_seed: int):
+        """Carry the deterministic identity into the collator."""
+        return sample.model_copy(update={"sample_index": int(index), "sample_seed": int(sample_seed)})
+
+    def get_sampling_state(self) -> dict[str, Any]:
+        """Return the immutable manifest needed to validate an exact resume."""
+        if self._sampling_state_cache is None:
+            id_digest = hashlib.blake2b(digest_size=16)
+            for trajectory_id in self._cached_ids:
+                encoded = str(trajectory_id).encode("utf-8")
+                id_digest.update(len(encoded).to_bytes(4, "little"))
+                id_digest.update(encoded)
+
+            if is_dataclass(self.config):
+                config_values = asdict(self.config)
+            else:
+                config_values = dict(vars(self.config))
+            # Evaluation and worker-count settings do not affect the indexed
+            # training sample returned by this dataset.
+            config_values = {
+                key: value
+                for key, value in config_values.items()
+                if not key.startswith("eval_") and not key.startswith("dataloader_")
+            }
+            config_payload = json.dumps(config_values, sort_keys=True, default=str).encode("utf-8")
+
+            self._sampling_state_cache = {
+                "mode": "index",
+                "version": INDEX_SAMPLING_VERSION,
+                "dataset_class": type(self).__name__,
+                "seed": self._index_sampling_seed,
+                "length": len(self),
+                "trajectory_ids_digest": id_digest.hexdigest(),
+                "dataset_fingerprint": getattr(self.dataset, "_fingerprint", None),
+                "data_config_digest": hashlib.blake2b(config_payload, digest_size=16).hexdigest(),
+            }
+        return dict(self._sampling_state_cache)
+
+    def set_sampling_state(self, saved_state: dict[str, Any]) -> None:
+        """Validate that this dataset recreates the checkpoint's sample stream."""
+        current_state = self.get_sampling_state()
+        mismatches = {
+            key: (saved_state.get(key), current_state.get(key))
+            for key in current_state
+            if saved_state.get(key) != current_state.get(key)
+        }
+        if mismatches:
+            details = ", ".join(
+                f"{key}: checkpoint={saved!r}, current={current!r}"
+                for key, (saved, current) in mismatches.items()
+            )
+            raise ValueError(f"Dataset sampling state is incompatible with exact resume ({details})")
 
     def _maybe_attach_context_trajectory(self, sample):
         """Attach context when language-context conditioning is enabled."""
@@ -348,7 +437,11 @@ class BaseDataset(torch.utils.data.Dataset):
 
         for dataset_path in self.datasets:
             # The preprocessing script creates individual cache directories for each dataset
-            individual_cache_dir = os.path.join(cache_dir, dataset_path.replace("/", "_").replace(":", "_"))
+            cache_key = dataset_path.replace("/", "_").replace(":", "_")
+            individual_cache_dir = os.path.join(cache_dir, cache_key)
+            alias_key = PROCESSED_DATASET_CACHE_ALIASES.get(cache_key)
+            if not os.path.exists(individual_cache_dir) and alias_key is not None:
+                individual_cache_dir = os.path.join(cache_dir, alias_key)
 
             if os.path.exists(individual_cache_dir):
                 info_file = os.path.join(individual_cache_dir, "dataset_info.json")

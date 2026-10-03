@@ -87,6 +87,16 @@ DATASET_CATEGORY = {
     ],
 }
 
+# Processed caches may retain the directory name of a renamed upstream
+# repository. Keep DATASET_MAP keys stable so raw metadata caches and existing
+# checkpoint manifests do not change merely because the artifact directory was
+# renamed.
+PROCESSED_DATASET_CACHE_ALIASES = {
+    "jesbu1_rfm_new_mit_franka_rfm_rfm_new_mit_franka_rfm": (
+        "jesbu1_rfm_new_mit_franka_rfm_nowrist_rfm_new_mit_franka_rfm_nowrist"
+    ),
+}
+
 DATASET_MAP = {
     "armnetbench_v01": {
         "train": ["villekuosmanen_armnetbench_robometer_v01_so101"],

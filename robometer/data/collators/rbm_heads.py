@@ -15,6 +15,7 @@ from .utils import convert_frames_to_pil_images, pad_list_to_max, write_mp4
 from robometer.data.dataset_types import PreferenceSample, ProgressSample
 from robometer.data.dataset_category import is_preference_only_ds
 from robometer.data.datasets.helpers import DataGenStrat
+from robometer.data.index_sampling import derive_index_seed
 from typing import List, Dict, Union
 from robometer.models.utils import convert_discrete_target_to_continuous
 from PIL import Image
@@ -183,7 +184,14 @@ class RBMBatchCollator(BaseCollator):
             if not 0.0 <= probability <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {probability}")
 
-    def _select_conditions(self, has_context: bool) -> tuple[bool, bool]:
+    @staticmethod
+    def _sample_rng(sample: PreferenceSample | ProgressSample, stream: str):
+        """Return an index-derived RNG, falling back for legacy/eval samples."""
+        if sample.sample_seed is None:
+            return np.random
+        return np.random.default_rng(derive_index_seed(sample.sample_seed, 0, stream))
+
+    def _select_conditions(self, has_context: bool, rng=None) -> tuple[bool, bool]:
         """Sample condition dropout while guaranteeing at least one available condition."""
         if self.conditioning_mode != "language_context" or not has_context:
             return True, False
@@ -196,10 +204,11 @@ class RBMBatchCollator(BaseCollator):
                 return True, False
             return use_language, use_context
 
-        use_language = np.random.random() >= self.language_condition_dropout_prob
-        use_context = np.random.random() >= self.context_condition_dropout_prob
+        rng = np.random if rng is None else rng
+        use_language = rng.random() >= self.language_condition_dropout_prob
+        use_context = rng.random() >= self.context_condition_dropout_prob
         if not use_language and not use_context:
-            if np.random.random() < 0.5:
+            if rng.random() < 0.5:
                 use_language = True
             else:
                 use_context = True
@@ -438,7 +447,11 @@ class RBMBatchCollator(BaseCollator):
         context_frame_counts = []
 
         for sample in progress_samples:
-            use_language, use_context = self._select_conditions(sample.context_trajectory is not None)
+            condition_rng = self._sample_rng(sample, "condition-dropout")
+            use_language, use_context = self._select_conditions(
+                sample.context_trajectory is not None,
+                rng=condition_rng,
+            )
             language_condition_used.append(use_language)
             context_condition_used.append(use_context)
 
@@ -449,7 +462,8 @@ class RBMBatchCollator(BaseCollator):
             # Optionally shuffle frames (except the first frame) and keep target progress aligned
             if self.shuffle_progress_frames and target_progress is not None and not self.inference:
                 if len(target_progress) > 1 and len(target_progress) == len(frames):
-                    shuffle_indices = np.random.permutation(range(1, len(frames)))
+                    shuffle_rng = self._sample_rng(sample, "progress-frame-shuffle")
+                    shuffle_indices = shuffle_rng.permutation(range(1, len(frames)))
                     frames = [frames[0]] + [frames[idx] for idx in shuffle_indices]
                     target_progress = [target_progress[0]] + [target_progress[idx] for idx in shuffle_indices]
                 else:
@@ -567,14 +581,26 @@ class RBMBatchCollator(BaseCollator):
             # Keep original order: chosen is always A (preference_label=1.0)
             preference_labels = np.ones(len(preference_samples), dtype=np.int32)
         else:
-            preference_labels = np.random.randint(0, 2, len(preference_samples))
+            preference_labels = np.asarray(
+                [
+                    self._sample_rng(sample, "preference-order").integers(0, 2)
+                    if sample.sample_seed is not None
+                    else np.random.randint(0, 2)
+                    for sample in preference_samples
+                ],
+                dtype=np.int32,
+            )
 
         # Build batch of conversations
         language_condition_used = []
         context_condition_used = []
         context_frame_counts = []
         for i, sample in enumerate(preference_samples):
-            use_language, use_context = self._select_conditions(sample.context_trajectory is not None)
+            condition_rng = self._sample_rng(sample, "condition-dropout")
+            use_language, use_context = self._select_conditions(
+                sample.context_trajectory is not None,
+                rng=condition_rng,
+            )
             language_condition_used.append(use_language)
             context_condition_used.append(use_context)
 

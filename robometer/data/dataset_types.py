@@ -52,6 +52,8 @@ class ProgressSample(BaseModel):
     sample_type: str = "progress"
     data_gen_strategy: Optional[str] = None
     resample_attempts: int = 1
+    sample_index: Optional[int] = None
+    sample_seed: Optional[int] = None
 
 
 class PreferenceSample(BaseModel):
@@ -65,6 +67,8 @@ class PreferenceSample(BaseModel):
     sample_type: str = "preference"
     data_gen_strategy: Optional[str] = None
     resample_attempts: int = 1
+    sample_index: Optional[int] = None
+    sample_seed: Optional[int] = None
 
 
 class AlignmentSample(BaseModel):
@@ -74,6 +78,8 @@ class AlignmentSample(BaseModel):
     trajectory_b: Trajectory
     sample_type: str = "alignment"
     resample_attempts: int = 1
+    sample_index: Optional[int] = None
+    sample_seed: Optional[int] = None
 
 
 SampleType = Union[PreferenceSample, ProgressSample, AlignmentSample]

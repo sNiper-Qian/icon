@@ -171,14 +171,23 @@ class AlignmentDataset(BaseDataset):
                     f"Requested alignment frame counts {requested_counts} outside "
                     f"{self._alignment_frame_counts[0]}-{self._alignment_frame_counts[-1]}"
                 )
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
+            raise IndexError(index)
+        with self._index_sampling_context(index) as sample_seed:
+            sample = self._generate_sample_for_index(index, requested_counts)
+        return self._attach_sample_identity(sample, index, sample_seed)
+
+    def _generate_sample_for_index(
+        self,
+        index: int,
+        requested_counts: tuple[int, int] | None,
+    ) -> AlignmentSample:
+        """Generate one alignment pair from an index-local random stream."""
         last_error: Exception | None = None
         anchor_index = index % len(self._anchors)
-        # Validation must compare the same pair and frame samples at every evaluation.
-        rng = (
-            random.Random(self.config.seed + 211 + index * 1_000_003)
-            if self.is_evaluation
-            else self._alignment_random
-        )
+        rng = self._alignment_random
         for attempt in range(1, 11):
             task, trajectory_a_idx = self._anchors[anchor_index]
             candidates = [idx for idx in self._eligible_by_task[task] if idx != trajectory_a_idx]

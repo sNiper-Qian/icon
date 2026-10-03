@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 from datasets import Dataset, Value, concatenate_datasets
 
+from robometer.data.datasets.base import BaseDataset
 from robometer.data.datasets import raw_cache
 from robometer.data.datasets.raw_cache import RawVideoFrames, load_raw_dataset_cache, resolve_raw_dataset_location
 from robometer.data.samplers.base import RBMBaseSampler
@@ -84,6 +85,50 @@ def test_resolve_raw_dataset_location_supports_renamed_repository_alias(tmp_path
     assert location.repository_dir == repository
     assert location.subset_dir == subset
     assert location.parquet_files == (subset / "train.parquet",)
+
+
+def test_processed_cache_supports_renamed_repository_alias(tmp_path):
+    cache_dir = (
+        tmp_path
+        / "jesbu1_rfm_new_mit_franka_rfm_nowrist_rfm_new_mit_franka_rfm_nowrist"
+    )
+    cache_dir.mkdir()
+    (cache_dir / "dataset_info.json").write_text("{}")
+
+    dataset = BaseDataset.__new__(BaseDataset)
+    dataset.datasets = ["jesbu1_rfm_new_mit_franka_rfm_rfm_new_mit_franka_rfm"]
+
+    available, missing = dataset._get_available_datasets(str(tmp_path))
+
+    assert available == [
+        (
+            "jesbu1_rfm_new_mit_franka_rfm_rfm_new_mit_franka_rfm",
+            str(cache_dir),
+        )
+    ]
+    assert missing == []
+
+
+def test_processed_cache_prefers_canonical_directory_over_alias(tmp_path):
+    canonical_name = "jesbu1_rfm_new_mit_franka_rfm_rfm_new_mit_franka_rfm"
+    canonical_dir = tmp_path / canonical_name
+    canonical_dir.mkdir()
+    (canonical_dir / "dataset_info.json").write_text("{}")
+
+    alias_dir = (
+        tmp_path
+        / "jesbu1_rfm_new_mit_franka_rfm_nowrist_rfm_new_mit_franka_rfm_nowrist"
+    )
+    alias_dir.mkdir()
+    (alias_dir / "dataset_info.json").write_text("{}")
+
+    dataset = BaseDataset.__new__(BaseDataset)
+    dataset.datasets = [canonical_name]
+
+    available, missing = dataset._get_available_datasets(str(tmp_path))
+
+    assert available == [(canonical_name, str(canonical_dir))]
+    assert missing == []
 
 
 def test_raw_metadata_and_indices_are_cached(monkeypatch, tmp_path):

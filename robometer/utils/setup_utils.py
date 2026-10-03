@@ -55,7 +55,6 @@ from robometer.data.datasets import (
     AlignmentDataset,
     BaseDataset,
     RBMDataset,
-    RepeatedDataset,
     StrategyFirstDataset,
 )
 from robometer.data.datasets.custom_eval import CustomEvalDataset
@@ -1521,7 +1520,12 @@ def setup_peft_model(rbm_model: RBM, cfg: PEFTConfig, target_module: str | None 
     return rbm_model
 
 
-def create_training_arguments(cfg: TrainingConfig, output_dir: str, is_eval: bool = False) -> TrainingArguments:
+def create_training_arguments(
+    cfg: TrainingConfig,
+    output_dir: str,
+    is_eval: bool = False,
+    data_seed: int = 42,
+) -> TrainingArguments:
     """Shared function to create TrainingArguments for both training and evaluation"""
 
     # Base arguments that are the same for both training and evaluation
@@ -1541,6 +1545,8 @@ def create_training_arguments(cfg: TrainingConfig, output_dir: str, is_eval: boo
         "dataloader_pin_memory": cfg.dataloader_pin_memory,
         "dataloader_num_workers": cfg.dataloader_num_workers,
         "dataloader_persistent_workers": cfg.dataloader_persistent_workers,
+        "seed": data_seed,
+        "data_seed": data_seed,
         "save_safetensors": True,
         "save_total_limit": 2,
         # Evaluation settings
@@ -1608,12 +1614,10 @@ def setup_dataset(cfg: DataConfig, is_eval: bool = False, sampler_kwargs=None, *
     sampler_kwargs["random_seed"] = cfg.seed
     kwargs["sampler_kwargs"] = sampler_kwargs
 
-    # Create the base dataset
-    dataset = dataset_cls[cfg.dataset_type](config=cfg, is_evaluation=is_eval, **kwargs)
-
-    if not is_eval:
-        dataset = RepeatedDataset(dataset)
-    return dataset
+    # The Trainer sampler owns shuffling and epoch repetition. Dataset samples
+    # are deterministic functions of their indices, which makes worker
+    # prefetching irrelevant to checkpoint resume.
+    return dataset_cls[cfg.dataset_type](config=cfg, is_evaluation=is_eval, **kwargs)
 
 
 def setup_custom_eval_dataset(cfg: DataConfig, sampler_type: str, verbose=True, sampler_kwargs=None):
