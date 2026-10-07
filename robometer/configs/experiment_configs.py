@@ -231,6 +231,14 @@ class DataConfig:
             "help": "Number of frames sampled from each context trajectory using even spacing and a random offset."
         },
     )
+    require_same_source_and_view: bool = field(
+        default=False,
+        metadata={
+            "help": "If True, same-task context and alignment trajectory pairs must also share "
+            "the same data_source and camera view. Camera view is read from the suffix after '@' "
+            "in frames_path; sources without an explicit suffix are treated as single-view."
+        },
+    )
 
     alignment_num_frames: int = field(
         default=24,

@@ -60,6 +60,30 @@ def flatten_dataset_paths(dataset_paths: Union[List[str], List[List[str]]]) -> L
     return flattened
 
 
+def camera_view_from_trajectory(item: dict[str, Any]) -> str | None:
+    """Return the camera name encoded in a trajectory's original video path."""
+    path = item.get("frames_path")
+    if not isinstance(path, str) or not path:
+        path = item.get("frames")
+    if not isinstance(path, str) or not path:
+        return None
+
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if "@" not in stem:
+        return None
+    view = stem.rsplit("@", 1)[1].strip()
+    return view or None
+
+
+def has_same_source_and_view(reference: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """Return whether two trajectories belong to the same source and camera stream."""
+    if reference.get("data_source") != candidate.get("data_source"):
+        return False
+    # Sources without an explicit ``clip@view`` suffix are treated as
+    # single-view. If only one side has a view, reject the inconsistent pair.
+    return camera_view_from_trajectory(reference) == camera_view_from_trajectory(candidate)
+
+
 def resolve_dataset_keys(
     dataset_keys: Union[List[str], List[List[str]]], split: str
 ) -> Union[List[str], List[List[str]]]:
@@ -304,13 +328,33 @@ class BaseDataset(torch.utils.data.Dataset):
         if sample.sample_type == "preference":
             task = sample.chosen_trajectory.task
             excluded_ids = {sample.chosen_trajectory.id, sample.rejected_trajectory.id}
+            reference_id = sample.chosen_trajectory.id
         else:
             task = sample.trajectory.task
             excluded_ids = {sample.trajectory.id}
+            reference_id = sample.trajectory.id
 
         if None in excluded_ids:
             logger.warning("Skipping context conditioning because a scored trajectory has no stable ID")
             return sample
+
+        require_same_source_and_view = bool(
+            getattr(self.config, "require_same_source_and_view", False)
+        )
+        reference_item = None
+        if require_same_source_and_view:
+            reference_indices = [
+                candidate_idx
+                for candidate_idx in self._combined_indices.get("task_indices", {}).get(task, [])
+                if self._cached_ids[candidate_idx] == reference_id
+            ]
+            if not reference_indices:
+                logger.warning(
+                    f"Skipping context conditioning because reference trajectory {reference_id!r} "
+                    "cannot be resolved for source/view matching"
+                )
+                return sample
+            reference_item = self.dataset[reference_indices[0]]
 
         successful_indices = set(self._combined_indices.get("quality_indices", {}).get("successful", []))
         candidate_indices = [
@@ -319,6 +363,10 @@ class BaseDataset(torch.utils.data.Dataset):
             if candidate_idx in successful_indices
             and self._cached_ids[candidate_idx] is not None
             and self._cached_ids[candidate_idx] not in excluded_ids
+            and (
+                not require_same_source_and_view
+                or has_same_source_and_view(reference_item, self.dataset[candidate_idx])
+            )
         ]
         if not candidate_indices:
             logger.trace(

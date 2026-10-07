@@ -6,7 +6,7 @@ import random
 from typing import Any
 
 from robometer.data.dataset_types import AlignmentSample
-from robometer.data.datasets.base import BaseDataset, _tuple_random_state
+from robometer.data.datasets.base import BaseDataset, _tuple_random_state, camera_view_from_trajectory
 from robometer.data.samplers.base import RBMBaseSampler
 from robometer.utils.logger import get_logger
 
@@ -88,7 +88,8 @@ class AlignmentDataset(BaseDataset):
         minimum_frames, maximum_frames = alignment_frame_count_range(config)
         self._alignment_frame_counts = tuple(range(minimum_frames, maximum_frames + 1))
         required_frames = maximum_frames
-        self._eligible_by_task: dict[str, list[int]] = {}
+        self._eligible_by_task: dict[Any, list[int]] = {}
+        require_same_source_and_view = bool(getattr(config, "require_same_source_and_view", False))
         excluded_tasks = excluded_tasks or set()
         excluded_trajectory_ids = excluded_trajectory_ids or set()
         for task, task_indices in self._combined_indices.get("optimal_by_task", {}).items():
@@ -107,7 +108,16 @@ class AlignmentDataset(BaseDataset):
                     and frame_count >= required_frames
                 ):
                     valid_by_id.setdefault(str(trajectory_id), trajectory_idx)
-            if len(valid_by_id) >= 2:
+            if require_same_source_and_view:
+                grouped_indices: dict[tuple[str | None, str | None], list[int]] = {}
+                for trajectory_idx in valid_by_id.values():
+                    item = self.dataset[trajectory_idx]
+                    source_view = (item.get("data_source"), camera_view_from_trajectory(item))
+                    grouped_indices.setdefault(source_view, []).append(trajectory_idx)
+                for source_view, trajectory_indices in grouped_indices.items():
+                    if len(trajectory_indices) >= 2:
+                        self._eligible_by_task[(task, source_view)] = trajectory_indices
+            elif len(valid_by_id) >= 2:
                 self._eligible_by_task[task] = list(valid_by_id.values())
 
         self._anchors = [
@@ -189,8 +199,8 @@ class AlignmentDataset(BaseDataset):
         anchor_index = index % len(self._anchors)
         rng = self._alignment_random
         for attempt in range(1, 11):
-            task, trajectory_a_idx = self._anchors[anchor_index]
-            candidates = [idx for idx in self._eligible_by_task[task] if idx != trajectory_a_idx]
+            task_key, trajectory_a_idx = self._anchors[anchor_index]
+            candidates = [idx for idx in self._eligible_by_task[task_key] if idx != trajectory_a_idx]
             trajectory_b_idx = rng.choice(candidates)
             if requested_counts is not None:
                 sample_count_a, sample_count_b = requested_counts

@@ -97,6 +97,7 @@ data:
   language_condition_dropout_prob: 0.0
   context_condition_dropout_prob: 0.0
   context_frames: 8  # Always sample this many evenly spaced context frames with a random offset
+  require_same_source_and_view: false  # Restrict context/alignment pairs to the same source and camera view
   alignment_num_frames: 24  # Legacy fixed-count fallback for old configs/checkpoints
   alignment_min_frames: 16
   alignment_max_frames: 32

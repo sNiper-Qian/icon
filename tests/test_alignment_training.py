@@ -238,6 +238,74 @@ def test_alignment_dataset_skips_singleton_tasks_and_returns_distinct_successes(
     )
 
 
+def test_alignment_pair_can_require_same_source_and_camera_view(monkeypatch):
+    def item(trajectory_id, source, view):
+        frames = np.zeros((8, 1, 1, 3), dtype=np.uint8)
+        return {
+            "id": trajectory_id,
+            "task": "pick cup",
+            "frames": frames,
+            "frames_path": f"/dataset/{trajectory_id}/clip@{view}.mp4",
+            "frames_shape": frames.shape,
+            "data_source": source,
+            "quality_label": "successful",
+            "is_robot": True,
+            "partial_success": None,
+            "metadata": {},
+        }
+
+    items = [
+        item("a", "source-a", "exterior"),
+        item("b", "source-a", "exterior"),
+        item("wrong-view", "source-a", "wrist"),
+        item("wrong-source", "source-b", "exterior"),
+    ]
+    indices = list(range(len(items)))
+    combined_indices = {
+        "robot_trajectories": indices,
+        "human_trajectories": [],
+        "optimal_by_task": {"pick cup": indices},
+        "suboptimal_by_task": {},
+        "quality_indices": {"successful": indices},
+        "task_indices": {"pick cup": indices},
+        "source_indices": {"source-a": [0, 1, 2], "source-b": [3]},
+        "partial_success_indices": {},
+        "paired_human_robot_by_task": {},
+        "tasks_with_multiple_quality_labels": [],
+    }
+
+    def fake_base_init(self, config, is_evaluation=False, filter_quality_labels=None):
+        self.config = config
+        self.is_evaluation = is_evaluation
+        self.dataset = _Dataset(items)
+        self._combined_indices = combined_indices
+        self.dataset_success_cutoff_map = {}
+
+    monkeypatch.setattr(alignment_dataset_module.BaseDataset, "__init__", fake_base_init)
+    config = SimpleNamespace(
+        seed=3,
+        alignment_num_frames=5,
+        alignment_min_frames=5,
+        alignment_max_frames=5,
+        alignment_frame_jitter=0.0,
+        require_same_source_and_view=True,
+        load_embeddings=False,
+        max_success=1.0,
+        max_frames=5,
+        progress_pred_type="absolute_wrt_total_frames",
+        predict_last_frame_partial_progress=False,
+        progress_loss_type="l2",
+        progress_discrete_bins=10,
+    )
+
+    dataset = AlignmentDataset(config)
+    assert len(dataset) == 2
+    for index in range(len(dataset)):
+        sample = dataset[index]
+        assert {sample.trajectory_a.id, sample.trajectory_b.id} == {"a", "b"}
+        assert sample.trajectory_a.data_source == sample.trajectory_b.data_source == "source-a"
+
+
 class _Tokenizer:
     def convert_tokens_to_ids(self, token):
         assert token == "<|prog_token|>"

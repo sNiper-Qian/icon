@@ -29,6 +29,7 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
     data.alignment_max_frames=16 \
     data.alignment_frame_jitter=0.15 \
     data.alignment_image_augmentation=false \
+    data.require_same_source_and_view=true \
     data.min_frames_per_trajectory=1 \
     data.dataset_backend=raw \
     'data.train_datasets=[rbm-1m-id]' \

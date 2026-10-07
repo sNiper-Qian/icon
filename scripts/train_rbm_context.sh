@@ -23,9 +23,6 @@ accelerate launch \
     train.py \
     trainer_cls=rbm_heads \
     model.base_model_id=Qwen/Qwen3-VL-4B-Instruct \
-    "training.load_from_checkpoint='logs/rgb_1m_host_alignment_raw_data_full_parameter_resumed_1000/ckpt-eval_loss=-0.9906_step=3750'" \
-    training.load_backbone_only=true \
-    training.reset_progress_token=false \
     model.model_type=default \
     model.torch_dtype=bfloat16 \
     model.use_peft=false \
@@ -48,6 +45,7 @@ accelerate launch \
     data.language_condition_dropout_prob=1.0 \
     data.context_condition_dropout_prob=0.0 \
     data.context_frames=8 \
+    data.require_same_source_and_view=true \
     'data.train_datasets=[rbm-1m-id]' \
     'data.eval_datasets=[rbm-1m-ood]' \
     data.max_frames=8 \

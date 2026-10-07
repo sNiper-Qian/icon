@@ -210,6 +210,54 @@ def test_context_excludes_both_preference_trajectories_and_can_cross_sources(dat
     assert truncate is False
 
 
+def test_context_can_require_same_data_source_and_camera_view():
+    frames = np.zeros((10, 2, 2, 3), dtype=np.uint8)
+    items = [
+        {
+            "id": "target",
+            "task": "pick cup",
+            "data_source": "source-a",
+            "quality_label": "successful",
+            "frames_path": "/dataset/episode_1/clip@exterior.mp4",
+        },
+        {
+            "id": "wrong-view",
+            "task": "pick cup",
+            "data_source": "source-a",
+            "quality_label": "successful",
+            "frames_path": "/dataset/episode_2/clip@wrist.mp4",
+            "frames": frames,
+            "frames_shape": frames.shape,
+        },
+        {
+            "id": "wrong-source",
+            "task": "pick cup",
+            "data_source": "source-b",
+            "quality_label": "successful",
+            "frames_path": "/dataset/episode_3/clip@exterior.mp4",
+            "frames": frames,
+            "frames_shape": frames.shape,
+        },
+        {
+            "id": "context",
+            "task": "pick cup",
+            "data_source": "source-a",
+            "quality_label": "successful",
+            "frames_path": "/dataset/episode_4/clip@exterior.mp4",
+            "frames": frames,
+            "frames_shape": frames.shape,
+        },
+    ]
+    dataset = _bare_context_dataset(items, {"pick cup": [0, 1, 2, 3]})
+    dataset.config.require_same_source_and_view = True
+    sample = ProgressSample(trajectory=_trajectory("target"))
+
+    result = dataset._attach_context_trajectory(sample)
+
+    assert result.context_trajectory.id == "context"
+    assert result.context_trajectory.data_source == "source-a"
+
+
 def test_missing_distinct_successful_context_falls_back_to_language_only():
     items = [
         {"id": "chosen", "task": "pick cup", "data_source": "source-a", "quality_label": "successful"},
