@@ -235,8 +235,8 @@ class DataConfig:
         default=False,
         metadata={
             "help": "If True, same-task context and alignment trajectory pairs must also share "
-            "the same data_source and camera view. Camera view is read from the suffix after '@' "
-            "in frames_path; sources without an explicit suffix are treated as single-view."
+            "the same data_source and camera view. Camera view is inferred from frames_path using "
+            "the dataset's supported naming convention; unlabeled sources are treated as single-view."
         },
     )
 

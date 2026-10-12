@@ -9,6 +9,7 @@ import torch
 from robometer.configs.experiment_configs import DataConfig
 from robometer.data.collators.rbm_heads import RBMBatchCollator
 from robometer.data.dataset_types import PreferenceSample, ProgressSample, Trajectory
+from robometer.data.datasets.base import camera_view_from_trajectory, has_same_source_and_view
 from robometer.data.datasets.custom_eval import CustomEvalDataset
 from robometer.data.datasets.rbm_data import RBMDataset, _tuple_random_state, random_offset_subsample_indices
 from robometer.data.datasets.strategy_first_dataset import StrategyFirstDataset
@@ -21,6 +22,47 @@ class _FixedOffsetRandom:
 
     def random(self):
         return self.offset_fraction
+
+
+@pytest.mark.parametrize("data_source", ["racer_train", "racer_val"])
+def test_racer_camera_view_is_inferred_from_raw_trajectory_number(data_source):
+    def item(number):
+        return {
+            "data_source": data_source,
+            "frames_path": f"/datasets/racer_rfm/{data_source}/batch_0000/trajectory_{number:04d}.mp4",
+            # The processed artifact does not encode Racer's camera and must not be used.
+            "frames": f"/cache/frames/trajectory_uuid-{number}.npz",
+        }
+
+    assert camera_view_from_trajectory(item(906)) == "racer_view_0"
+    assert camera_view_from_trajectory(item(907)) == "racer_view_1"
+    assert camera_view_from_trajectory(item(908)) == "racer_view_2"
+    assert has_same_source_and_view(item(906), item(909))
+    assert not has_same_source_and_view(item(906), item(907))
+
+
+def test_racer_camera_view_can_be_identified_from_path_when_source_is_missing():
+    item = {"frames_path": "/datasets/racer_rfm/racer_val/batch_0000/trajectory_0907.mp4"}
+
+    assert camera_view_from_trajectory(item) == "racer_view_1"
+
+
+def test_generic_trajectory_filename_is_not_assumed_to_use_racer_layout():
+    item = {
+        "data_source": "another_dataset",
+        "frames_path": "/datasets/another_dataset/trajectory_0907.mp4",
+    }
+
+    assert camera_view_from_trajectory(item) is None
+
+
+def test_explicit_camera_suffix_still_takes_precedence():
+    item = {
+        "data_source": "racer_val",
+        "frames_path": "/datasets/racer_val/clip@exterior.mp4",
+    }
+
+    assert camera_view_from_trajectory(item) == "exterior"
 
 
 class _Dataset:

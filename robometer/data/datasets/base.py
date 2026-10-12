@@ -27,6 +27,11 @@ from robometer.utils.logger import get_logger
 logger = get_logger()
 
 
+_RACER_DATA_SOURCES = frozenset({"racer_train", "racer_val"})
+_RACER_TRAJECTORY_STEM = re.compile(r"^trajectory_(\d+)$")
+_RACER_PATH_COMPONENT = re.compile(r"(?:^|[/\\])racer_(?:train|val)(?:[/\\]|$)")
+
+
 def _tuple_random_state(value):
     """Convert JSON-loaded random state lists back to tuples for random.setstate."""
     if isinstance(value, list):
@@ -61,7 +66,13 @@ def flatten_dataset_paths(dataset_paths: Union[List[str], List[List[str]]]) -> L
 
 
 def camera_view_from_trajectory(item: dict[str, Any]) -> str | None:
-    """Return the camera name encoded in a trajectory's original video path."""
+    """Return a stable camera-stream key from a trajectory's original video path.
+
+    Most multi-camera datasets encode the camera after ``@`` in the filename.
+    Racer instead stores three camera views consecutively, so trajectory number
+    modulo three identifies the camera while integer division identifies the
+    synchronized three-view group.
+    """
     path = item.get("frames_path")
     if not isinstance(path, str) or not path:
         path = item.get("frames")
@@ -69,17 +80,25 @@ def camera_view_from_trajectory(item: dict[str, Any]) -> str | None:
         return None
 
     stem = os.path.splitext(os.path.basename(path))[0]
-    if "@" not in stem:
-        return None
-    view = stem.rsplit("@", 1)[1].strip()
-    return view or None
+    if "@" in stem:
+        view = stem.rsplit("@", 1)[1].strip()
+        return view or None
+
+    data_source = item.get("data_source")
+    is_racer = data_source in _RACER_DATA_SOURCES or _RACER_PATH_COMPONENT.search(path) is not None
+    if is_racer:
+        match = _RACER_TRAJECTORY_STEM.fullmatch(stem)
+        if match is not None:
+            return f"racer_view_{int(match.group(1)) % 3}"
+
+    return None
 
 
 def has_same_source_and_view(reference: dict[str, Any], candidate: dict[str, Any]) -> bool:
     """Return whether two trajectories belong to the same source and camera stream."""
     if reference.get("data_source") != candidate.get("data_source"):
         return False
-    # Sources without an explicit ``clip@view`` suffix are treated as
+    # Sources without an explicit or source-specific camera key are treated as
     # single-view. If only one side has a view, reject the inconsistent pair.
     return camera_view_from_trajectory(reference) == camera_view_from_trajectory(candidate)
 
