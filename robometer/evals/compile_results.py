@@ -266,6 +266,12 @@ def run_reward_alignment_eval_per_trajectory(
         video_path = results_for_trajectory[0]["video_path"]
         partial_success = results_for_trajectory[0].get("partial_success")
 
+        # Dataset samples can carry scalar metadata as 0-d tensors. Normalize
+        # it here so arithmetic, plotting, and string formatting all see the
+        # same plain Python value.
+        if isinstance(partial_success, torch.Tensor) and partial_success.numel() == 1:
+            partial_success = partial_success.detach().cpu().item()
+
         if is_discrete_mode and partial_success is not None:
             if isinstance(partial_success, torch.Tensor):
                 # [num_bins] -> [1, 1, num_bins]
@@ -475,7 +481,7 @@ def run_reward_alignment_eval_per_trajectory(
             )
 
             title = f"Task: {task} - {quality_label}\nLoss: {traj_loss:.3f}, pearson: {traj_pearson:.2f}"
-            if partial_success is not None:
+            if isinstance(partial_success, (int, float, np.number)):
                 title += f", partial_success: {partial_success:.3f}"
 
             fig = create_combined_progress_success_plot(

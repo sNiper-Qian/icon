@@ -335,6 +335,7 @@ class QwenVisionT5CausalRBM(PredictionHeadsMixin, PreTrainedModel):
         input_ids: torch.Tensor,
         image_features: list[torch.Tensor],
         context_frame_counts: torch.Tensor | None,
+        context_progress_token_counts: torch.Tensor | None,
         sample_type: str,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[list[int]], list[list[int]], list[int]]:
         sequences: list[torch.Tensor] = []
@@ -347,6 +348,10 @@ class QwenVisionT5CausalRBM(PredictionHeadsMixin, PreTrainedModel):
         for batch_index, ids_tensor in enumerate(input_ids):
             ids = ids_tensor.tolist()
             context_count = int(context_frame_counts[batch_index]) if context_frame_counts is not None else 0
+            add_context_progress_tokens = (
+                context_progress_token_counts is not None
+                and int(context_progress_token_counts[batch_index]) > 0
+            )
             local_image_index = 0
             in_trajectory_b = False
             frame_index = {0: 0, 1: 0, 2: 0}  # context, A, B
@@ -389,7 +394,7 @@ class QwenVisionT5CausalRBM(PredictionHeadsMixin, PreTrainedModel):
                     local_image_index += 1
                     frame_index[trajectory_type] += 1
 
-                    if trajectory_type in (1, 2):
+                    if trajectory_type in (1, 2) or add_context_progress_tokens:
                         progress_position = self._append_special(
                             sequence,
                             positions,
@@ -397,7 +402,8 @@ class QwenVisionT5CausalRBM(PredictionHeadsMixin, PreTrainedModel):
                             trajectory_type,
                             temporal_index,
                         )
-                        (prog_b if trajectory_type == 2 else prog_a).append(progress_position)
+                        if trajectory_type in (1, 2):
+                            (prog_b if trajectory_type == 2 else prog_a).append(progress_position)
                     cursor = vision_end + 1
                     continue
 
@@ -494,6 +500,7 @@ class QwenVisionT5CausalRBM(PredictionHeadsMixin, PreTrainedModel):
         sample_type: str = "progress",
         timing_raw: dict[str, float] | None = None,
         context_frame_counts: torch.Tensor | None = None,
+        context_progress_token_counts: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[ModelOutput, dict[str, float]]:
         del attention_mask, video_grid_thw, kwargs
@@ -517,7 +524,13 @@ class QwenVisionT5CausalRBM(PredictionHeadsMixin, PreTrainedModel):
                 positions_a,
                 positions_b,
                 preference_positions,
-            ) = self._build_visual_sequences(input_ids, image_features, context_frame_counts, sample_type)
+            ) = self._build_visual_sequences(
+                input_ids,
+                image_features,
+                context_frame_counts,
+                context_progress_token_counts,
+                sample_type,
+            )
             language_states, language_mask = self._prepare_language(
                 text_embeddings, text_attention_mask, language_condition_used
             )

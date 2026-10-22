@@ -37,6 +37,23 @@ from robometer.utils.video_utils import create_policy_ranking_grid
 logger = get_logger()
 
 
+def _make_custom_eval_data_config(data_config):
+    """Copy the training data config without training-only DTW supervision.
+
+    A pair-keyed DTW cache is generated for the training dataset and therefore
+    cannot be expected to contain query/context pairs from custom evaluation
+    datasets (for example, RBM-OOD). Custom evaluations only need their native
+    progress targets to score model predictions, so use absolute-time targets
+    and avoid loading the training cache altogether.
+    """
+    eval_cfg = copy.deepcopy(data_config)
+    if getattr(eval_cfg, "progress_pred_type", None) == "dtw":
+        eval_cfg.progress_pred_type = "absolute_wrt_total_frames"
+        eval_cfg.dtw_label_cache_path = None
+        eval_cfg.dtw_pair_cache_require_hit = False
+    return eval_cfg
+
+
 def seed_worker(worker_id):
     """Set random seed for dataloader workers."""
     import random
@@ -707,7 +724,7 @@ class RBMHeadsTrainer(ResumeSchedulerRecoveryMixin, Trainer):
 
     def _setup_eval_dataset(self, eval_type, eval_dataset):
         """Setup dataset and dataloader for evaluation."""
-        eval_cfg = copy.deepcopy(self.config.data)
+        eval_cfg = _make_custom_eval_data_config(self.config.data)
 
         # explicitly set dataset type to rbm for custom eval datasets
         eval_cfg.dataset_type = "rbm"
@@ -720,6 +737,9 @@ class RBMHeadsTrainer(ResumeSchedulerRecoveryMixin, Trainer):
         # Create custom eval dataset with the appropriate sampler
         sampler_kwargs = {}
         sampler_kwargs["random_seed"] = self.config.custom_eval.custom_eval_random_seed
+        sampler_kwargs["require_context_trajectory"] = bool(
+            getattr(self.config.custom_eval, "require_context_trajectory", False)
+        )
 
         if eval_type == "reward_alignment":
             sampler_kwargs["max_trajectories"] = self.config.custom_eval.reward_alignment_max_trajectories
@@ -2307,6 +2327,7 @@ class RBMHeadsTrainer(ResumeSchedulerRecoveryMixin, Trainer):
                     "sample_type": sample_type,
                     "timing_raw": self.timing_raw,
                     "context_frame_counts": inputs.get("context_frame_counts", None),
+                    "context_progress_token_counts": inputs.get("context_progress_token_counts", None),
                 }
                 if self.config.model.model_type == "qwen_vision_t5_causal":
                     model_kwargs.update({

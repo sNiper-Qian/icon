@@ -7,20 +7,25 @@ import random
 import re
 from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
-from typing import Any, Dict, List, Tuple, Set, Optional, Union
+from typing import Any
+
 import torch
 
 from datasets import Dataset, concatenate_datasets
 from robometer.configs.experiment_configs import DataConfig
-from robometer.data.datasets.helpers import load_dataset_success_percent
 from robometer.data.dataset_category import (
     DATASET_MAP,
-    DATA_SOURCE_CATEGORY,
     PROCESSED_DATASET_CACHE_ALIASES,
     get_paired_ds,
 )
+from robometer.data.datasets.helpers import (
+    load_dataset_success_percent,
+    load_json_with_retries,
+    retry_transient_io,
+)
 from robometer.data.datasets.raw_cache import load_raw_dataset_cache
 from robometer.data.index_sampling import INDEX_SAMPLING_VERSION, derive_index_seed, isolated_random_seed
+from robometer.data.robofac_camera_views import robofac_camera_registry_fingerprint, verified_robofac_camera_view
 from robometer.utils.distributed import banner
 from robometer.utils.logger import get_logger
 
@@ -30,6 +35,9 @@ logger = get_logger()
 _RACER_DATA_SOURCES = frozenset({"racer_train", "racer_val"})
 _RACER_TRAJECTORY_STEM = re.compile(r"^trajectory_(\d+)$")
 _RACER_PATH_COMPONENT = re.compile(r"(?:^|[/\\])racer_(?:train|val)(?:[/\\]|$)")
+_ROBOFAC_SIMULATION_SOURCES = frozenset(
+    {"simulation_data/simulation_data", "simulation_data/success_data"}
+)
 
 
 def _tuple_random_state(value):
@@ -39,22 +47,22 @@ def _tuple_random_state(value):
     return value
 
 
-def random_offset_subsample_indices(num_frames: int, context_frames: int, rng: random.Random) -> list[int]:
-    """Return exactly context_frames evenly spaced indices with a random temporal phase."""
+def evenly_spaced_subsample_indices(num_frames: int, context_frames: int) -> list[int]:
+    """Return exactly context_frames deterministic indices spanning both endpoints."""
     if num_frames < 1:
         return []
     if context_frames < 1:
         raise ValueError(f"context_frames must be at least 1, got {context_frames}")
+    if context_frames == 1:
+        return [0]
 
-    frame_spacing = num_frames / context_frames
-    random_offset = rng.random() * frame_spacing
     return [
-        min(int(random_offset + frame_idx * frame_spacing), num_frames - 1)
+        (frame_idx * (num_frames - 1) + (context_frames - 1) // 2) // (context_frames - 1)
         for frame_idx in range(context_frames)
     ]
 
 
-def flatten_dataset_paths(dataset_paths: Union[List[str], List[List[str]]]) -> List[str]:
+def flatten_dataset_paths(dataset_paths: list[str] | list[list[str]]) -> list[str]:
     """Flatten grouped dataset paths for loaders that concatenate all datasets."""
     flattened = []
     for item in dataset_paths:
@@ -73,6 +81,8 @@ def camera_view_from_trajectory(item: dict[str, Any]) -> str | None:
     modulo three identifies the camera while integer division identifies the
     synchronized three-view group.
     """
+    if _is_robofac_trajectory(item):
+        return verified_robofac_camera_view(item)
     path = item.get("frames_path")
     if not isinstance(path, str) or not path:
         path = item.get("frames")
@@ -94,18 +104,71 @@ def camera_view_from_trajectory(item: dict[str, Any]) -> str | None:
     return None
 
 
+def _is_robofac_trajectory(item: dict[str, Any]) -> bool:
+    source = item.get("data_source")
+    source_path = item.get("source_path")
+    return (
+        source in _ROBOFAC_SIMULATION_SOURCES
+        or (isinstance(source, str) and source.startswith("realworld_data/so100_"))
+        or (
+            isinstance(source_path, str)
+            and source_path.replace("\\", "/").startswith(("simulation_data/", "realworld_data/so100_"))
+        )
+    )
+
+
+def _robofac_simulation_environment(item: dict[str, Any]) -> str | None:
+    """Extract RoboFAC's simulator environment across its quality-split sources.
+
+    RoboFAC stores successful simulations under ``simulation_data/success_data``
+    and failed simulations under ``simulation_data/simulation_data``.  The
+    original ``source_path`` retains the common environment name, while the
+    canonical ``data_source`` does not. This identifies the environment ONLY;
+    a separately verified camera ID is also required for strict matching.
+    """
+    data_source = item.get("data_source")
+    if data_source not in _ROBOFAC_SIMULATION_SOURCES:
+        return None
+    source_path = item.get("source_path")
+    if not isinstance(source_path, str) or not source_path:
+        return None
+    parts = source_path.replace("\\", "/").strip("/").split("/")
+    if data_source == "simulation_data/success_data":
+        if len(parts) < 3 or parts[:2] != ["simulation_data", "success_data"]:
+            return None
+        return parts[2]
+    if len(parts) < 2 or parts[0] != "simulation_data" or parts[1] == "success_data":
+        return None
+    return parts[1]
+
+
+def context_source_and_view(item: dict[str, Any]) -> tuple[str | None, str | None] | None:
+    """Return a strict matching key, or None for an unverifiable RoboFAC view.
+
+    RoboFAC simulation rows need dataset-specific normalization because quality
+    groups are stored as separate data sources. Environment agreement alone
+    does not establish camera agreement. Unknown views must not be grouped
+    together, including in alignment training and evaluation eligibility.
+    Other datasets retain the existing source/view behavior.
+    """
+    if _is_robofac_trajectory(item):
+        robofac_environment = _robofac_simulation_environment(item)
+        camera = verified_robofac_camera_view(item)
+        if robofac_environment is None or camera is None:
+            return None
+        return (f"robofac_simulation/{robofac_environment}", camera)
+    return (item.get("data_source"), camera_view_from_trajectory(item))
+
+
 def has_same_source_and_view(reference: dict[str, Any], candidate: dict[str, Any]) -> bool:
     """Return whether two trajectories belong to the same source and camera stream."""
-    if reference.get("data_source") != candidate.get("data_source"):
-        return False
-    # Sources without an explicit or source-specific camera key are treated as
-    # single-view. If only one side has a view, reject the inconsistent pair.
-    return camera_view_from_trajectory(reference) == camera_view_from_trajectory(candidate)
+    reference_key = context_source_and_view(reference)
+    return reference_key is not None and reference_key == context_source_and_view(candidate)
 
 
 def resolve_dataset_keys(
-    dataset_keys: Union[List[str], List[List[str]]], split: str
-) -> Union[List[str], List[List[str]]]:
+    dataset_keys: list[str] | list[list[str]], split: str
+) -> list[str] | list[list[str]]:
     resolved_datasets = []
     for key in dataset_keys:
         if key in DATASET_MAP:
@@ -137,7 +200,7 @@ def resolve_dataset_keys(
     return deduplicated_datasets
 
 
-def resolve_dataset_key_groups(dataset_keys: List[str], split: str) -> Dict[str, List[str]]:
+def resolve_dataset_key_groups(dataset_keys: list[str], split: str) -> dict[str, list[str]]:
     """Resolve aliases independently for separately reported evaluation datasets."""
     groups = {}
     for dataset_key in dataset_keys:
@@ -154,7 +217,7 @@ def resolve_dataset_key_groups(dataset_keys: List[str], split: str) -> Dict[str,
 
 class BaseDataset(torch.utils.data.Dataset):
     def __init__(
-        self, config: DataConfig, is_evaluation: bool = False, filter_quality_labels: Optional[List[str]] = None
+        self, config: DataConfig, is_evaluation: bool = False, filter_quality_labels: list[str] | None = None
     ):
         """Initialize BaseDataset.
 
@@ -224,8 +287,19 @@ class BaseDataset(torch.utils.data.Dataset):
         )
 
         # Set cached fields after filtering
-        self._cached_ids = self.dataset["id"]
-        self._cached_is_robot = self.dataset["is_robot"]
+        # Materialize hot scalar columns once. Hugging Face Column.__getitem__
+        # reconstructs an Arrow view per scalar access and is prohibitively
+        # expensive inside context-candidate loops.
+        self._cached_ids = list(self.dataset["id"])
+        self._cached_is_robot = list(self.dataset["is_robot"])
+        # Samplers are initialized with the same Dataset object. Reuse these
+        # materialized columns instead of paying the Arrow conversion cost and
+        # memory overhead a second time.
+        self.dataset._robometer_cached_ids = self._cached_ids
+        self.dataset._robometer_cached_is_robot = self._cached_is_robot
+        self._successful_context_indices = frozenset(
+            self._combined_indices.get("quality_indices", {}).get("successful", [])
+        )
 
         logger.info(f"Dataset loaded with {len(self.dataset)} total trajectories")
         # Log trajectory counts per quality label
@@ -237,11 +311,11 @@ class BaseDataset(torch.utils.data.Dataset):
                 logger.info(f"  quality_label {label}: {quality_counts[label]} trajectories")
 
         # Initialize resampling stats containers shared by subclasses
-        self._resample_attempt_stats: Dict[str, collections.defaultdict[str, List[int]]] = {
+        self._resample_attempt_stats: dict[str, collections.defaultdict[str, list[int]]] = {
             "preference": collections.defaultdict(list),
             "progress": collections.defaultdict(list),
         }
-        self._resample_dataset_attempt_stats: Dict[str, collections.defaultdict[str, List[int]]] = {
+        self._resample_dataset_attempt_stats: dict[str, collections.defaultdict[str, list[int]]] = {
             "preference": collections.defaultdict(list),
             "progress": collections.defaultdict(list),
         }
@@ -310,6 +384,11 @@ class BaseDataset(torch.utils.data.Dataset):
                 "dataset_fingerprint": getattr(self.dataset, "_fingerprint", None),
                 "data_config_digest": hashlib.blake2b(config_payload, digest_size=16).hexdigest(),
             }
+            if getattr(self.config, "require_same_source_and_view", False) and any(
+                _is_robofac_trajectory({"data_source": source})
+                for source in self._combined_indices.get("source_indices", {})
+            ):
+                self._sampling_state_cache["robofac_camera_registry_digest"] = robofac_camera_registry_fingerprint()
         return dict(self._sampling_state_cache)
 
     def set_sampling_state(self, saved_state: dict[str, Any]) -> None:
@@ -330,8 +409,41 @@ class BaseDataset(torch.utils.data.Dataset):
     def _maybe_attach_context_trajectory(self, sample):
         """Attach context when language-context conditioning is enabled."""
         if getattr(self.config, "conditioning_mode", "language") == "language_context":
-            return self._attach_context_trajectory(sample)
+            sample = self._attach_context_trajectory(sample)
+            return self._apply_pair_dtw_labels(sample)
         return sample
+
+    def _apply_pair_dtw_labels(self, sample):
+        """Apply exact query-context labels after the context ID is known."""
+        if getattr(self.config, "progress_pred_type", None) != "dtw":
+            return sample
+        trajectory_loader = getattr(self, "pref_sampler", None) or getattr(self, "progress_sampler", None)
+        if trajectory_loader is None:
+            trajectory_loader = getattr(self, "sampler", None)
+        cache = getattr(trajectory_loader, "_dtw_label_cache", None) if trajectory_loader is not None else None
+        if cache is None or not cache.pair_keyed:
+            return sample
+
+        context_id = sample.context_trajectory.id if sample.context_trajectory is not None else None
+        context_task = sample.context_trajectory.task if sample.context_trajectory is not None else None
+        if sample.sample_type == "preference":
+            return sample.model_copy(
+                update={
+                    "chosen_trajectory": trajectory_loader.apply_pair_dtw_label(
+                        sample.chosen_trajectory, context_id, context_task
+                    ),
+                    "rejected_trajectory": trajectory_loader.apply_pair_dtw_label(
+                        sample.rejected_trajectory, context_id, context_task
+                    ),
+                }
+            )
+        return sample.model_copy(
+            update={
+                "trajectory": trajectory_loader.apply_pair_dtw_label(
+                    sample.trajectory, context_id, context_task
+                )
+            }
+        )
 
     def _attach_context_trajectory(self, sample):
         """Attach a distinct successful same-task trajectory when one exists."""
@@ -375,7 +487,11 @@ class BaseDataset(torch.utils.data.Dataset):
                 return sample
             reference_item = self.dataset[reference_indices[0]]
 
-        successful_indices = set(self._combined_indices.get("quality_indices", {}).get("successful", []))
+        successful_indices = getattr(self, "_successful_context_indices", None)
+        if successful_indices is None:
+            successful_indices = frozenset(
+                self._combined_indices.get("quality_indices", {}).get("successful", [])
+            )
         candidate_indices = [
             candidate_idx
             for candidate_idx in self._combined_indices.get("task_indices", {}).get(task, [])
@@ -393,7 +509,18 @@ class BaseDataset(torch.utils.data.Dataset):
             )
             return sample
 
-        context_idx = self._context_random.choice(candidate_indices)
+        if getattr(self, "is_evaluation", False):
+            # Keep one stable context for every prefix of the same scored
+            # trajectory. Besides making evaluation reproducible, this avoids
+            # confounding temporal metrics by changing the demonstration over
+            # the course of a trajectory.
+            context_key = f"{self._index_sampling_seed}\0{task}\0{reference_id}".encode("utf-8")
+            context_position = int.from_bytes(
+                hashlib.blake2b(context_key, digest_size=8).digest(), "little"
+            ) % len(candidate_indices)
+            context_idx = candidate_indices[context_position]
+        else:
+            context_idx = self._context_random.choice(candidate_indices)
         context_item = self.dataset[context_idx]
         if context_item.get("quality_label") != "successful":
             raise ValueError(
@@ -406,9 +533,7 @@ class BaseDataset(torch.utils.data.Dataset):
             logger.warning(f"Skipping context trajectory {context_item.get('id')} because it has no frames")
             return sample
 
-        frame_indices = random_offset_subsample_indices(
-            int(frames_shape[0]), self.config.context_frames, self._context_random
-        )
+        frame_indices = evenly_spaced_subsample_indices(int(frames_shape[0]), self.config.context_frames)
         context_trajectory = trajectory_loader._get_traj_from_data(
             context_item,
             frame_indices=frame_indices,
@@ -422,7 +547,7 @@ class BaseDataset(torch.utils.data.Dataset):
         )
         return sample.model_copy(update={"context_trajectory": context_trajectory})
 
-    def _load_all_datasets(self) -> Tuple[Dataset, Dict[str, Any]]:
+    def _load_all_datasets(self) -> tuple[Dataset, dict[str, Any]]:
         """Load trajectory data using the configured storage backend.
 
         Returns:
@@ -460,7 +585,7 @@ class BaseDataset(torch.utils.data.Dataset):
                 "This will create the necessary index-based cache for efficient data loading."
             )
 
-    def _load_raw_datasets(self) -> Tuple[Dataset, Dict[str, Any]]:
+    def _load_raw_datasets(self) -> tuple[Dataset, dict[str, Any]]:
         """Load raw parquet metadata and cached indices while leaving frames in MP4 files."""
         raw_root = getattr(self.config, "raw_dataset_path", "") or os.environ.get("ROBOMETER_DATASET_PATH", "")
         if not raw_root:
@@ -491,7 +616,7 @@ class BaseDataset(torch.utils.data.Dataset):
         logger.info(f"Loaded {len(dataset)} raw trajectories from {len(loaded_datasets)} metadata/index caches")
         return dataset, combined_indices
 
-    def _get_available_datasets(self, cache_dir: str) -> Tuple[List[Tuple[str, str]], List[str]]:
+    def _get_available_datasets(self, cache_dir: str) -> tuple[list[tuple[str, str]], list[str]]:
         """Check which datasets are available in the cache.
 
         Returns:
@@ -514,12 +639,11 @@ class BaseDataset(torch.utils.data.Dataset):
                 info_file = os.path.join(individual_cache_dir, "dataset_info.json")
                 if os.path.exists(info_file):
                     try:
-                        with open(info_file) as f:
-                            json.load(f)
+                        load_json_with_retries(info_file)
 
                         available_datasets.append((dataset_path, individual_cache_dir))
                         logger.debug(f"Found cache: {individual_cache_dir}")
-                    except:
+                    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError):
                         logger.warning(f"Cache info file corrupted, skipping: {individual_cache_dir}")
                         continue
                 else:
@@ -546,7 +670,7 @@ class BaseDataset(torch.utils.data.Dataset):
 
         return available_datasets, missing_datasets
 
-    def _load_datasets(self, available_datasets: List[Tuple[str, str]]) -> Tuple[List[Dataset], List[Dict[str, Any]]]:
+    def _load_datasets(self, available_datasets: list[tuple[str, str]]) -> tuple[list[Dataset], list[dict[str, Any]]]:
         """Load datasets from cache and return them along with per-dataset index mappings.
 
         Args:
@@ -567,15 +691,17 @@ class BaseDataset(torch.utils.data.Dataset):
                 logger.warning(f"Processed dataset not found at {dataset_cache_dir}, skipping...")
                 continue
 
-            dataset = Dataset.load_from_disk(dataset_cache_dir, keep_in_memory=True)
+            dataset = retry_transient_io(
+                lambda: Dataset.load_from_disk(dataset_cache_dir, keep_in_memory=True),
+                f"loading processed dataset metadata {dataset_cache_dir}",
+            )
             loaded_datasets.append(dataset)
 
             # Load index mappings
             indices = {}
             mappings_file = os.path.join(individual_cache_dir, "index_mappings.json")
             if os.path.exists(mappings_file):
-                with open(mappings_file) as f:
-                    indices = json.load(f)
+                indices = load_json_with_retries(mappings_file)
 
             dataset_indices_list.append(indices)
 
@@ -587,8 +713,8 @@ class BaseDataset(torch.utils.data.Dataset):
         return loaded_datasets, dataset_indices_list
 
     def _build_indices(
-        self, loaded_datasets: List[Dataset], dataset_indices_list: List[Dict[str, Any]], cached_is_robot: List[bool]
-    ) -> Dict[str, Any]:
+        self, loaded_datasets: list[Dataset], dataset_indices_list: list[dict[str, Any]], cached_is_robot: list[bool]
+    ) -> dict[str, Any]:
         """Build combined indices from loaded datasets and their index mappings.
 
         Args:
@@ -612,7 +738,7 @@ class BaseDataset(torch.utils.data.Dataset):
 
         offset = 0
 
-        for dataset, indices in zip(loaded_datasets, dataset_indices_list):
+        for dataset, indices in zip(loaded_datasets, dataset_indices_list, strict=False):
             # Adjust indices by adding offset and combine
             for key in combined_indices:
                 if key in indices:
@@ -638,11 +764,11 @@ class BaseDataset(torch.utils.data.Dataset):
             combined_indices["suboptimal_by_task"].keys()
         )
         # Add it to combined_indices so samplers can access it
-        combined_indices["tasks_with_multiple_quality_labels"] = list(tasks_with_multiple_quality_labels)
+        combined_indices["tasks_with_multiple_quality_labels"] = sorted(tasks_with_multiple_quality_labels)
 
         return combined_indices
 
-    def _load_preprocessed_cache(self, cache_dir: str, is_training: bool = True) -> Tuple[Dataset, Dict[str, Any]]:
+    def _load_preprocessed_cache(self, cache_dir: str, is_training: bool = True) -> tuple[Dataset, dict[str, Any]]:
         """Load the preprocessed cache with index mappings for datasets.
 
         Returns:
@@ -694,12 +820,12 @@ class BaseDataset(torch.utils.data.Dataset):
 
     def _filter_dataset(
         self,
-        excluded_keywords: List[str],
+        excluded_keywords: list[str],
         min_frames: int,
         dataset: Dataset,
-        combined_indices: Dict[str, Any],
-        filter_quality_labels: Optional[List[str]] = None,
-    ) -> Tuple[Dataset, Dict[str, Any]]:
+        combined_indices: dict[str, Any],
+        filter_quality_labels: list[str] | None = None,
+    ) -> tuple[Dataset, dict[str, Any]]:
         """Filter dataset based on multiple criteria simultaneously.
 
         Filters out trajectories that:
@@ -726,7 +852,7 @@ class BaseDataset(torch.utils.data.Dataset):
 
         # Pre-compute tasks with only one partial_success category (for datasets with partial_success)
         all_tasks = dataset["task"]
-        data_sources = dataset["data_source"]
+        dataset["data_source"]
         # Handle case where partial_success column might not exist
         if "partial_success" in dataset.column_names:
             partial_successes = dataset["partial_success"]
@@ -736,7 +862,7 @@ class BaseDataset(torch.utils.data.Dataset):
         # Group trajectories with partial_success by task
         tasks_to_partial_success = collections.defaultdict(set)
 
-        for task, partial_success in zip(all_tasks, partial_successes):
+        for task, partial_success in zip(all_tasks, partial_successes, strict=False):
             if task is None:
                 continue
             # Check if this trajectory has partial_success
@@ -762,15 +888,13 @@ class BaseDataset(torch.utils.data.Dataset):
             drop_kw = []
             drop_frames = []
             drop_quality = []
-            drop_roboarena = []
 
-            for idx, (task, fs, quality_label, data_source, partial_success) in enumerate(
-                zip(tasks, frames_shapes, quality_labels, data_sources_batch, batch_partial_success)
+            for _idx, (task, fs, quality_label, _data_source, _partial_success) in enumerate(
+                zip(tasks, frames_shapes, quality_labels, data_sources_batch, batch_partial_success, strict=False)
             ):
                 dkw = False
                 dfr = False
                 dq = False
-                dr = False
 
                 # Check excluded keywords
                 if task is not None:
@@ -851,7 +975,7 @@ class BaseDataset(torch.utils.data.Dataset):
             keep_indices = [
                 i
                 for i, (dkw, dfr, dq) in enumerate(
-                    zip(drop_kw_list, drop_frames_list, drop_quality_list)  # , drop_roboarena_list)
+                    zip(drop_kw_list, drop_frames_list, drop_quality_list, strict=False)  # , drop_roboarena_list)
                 )
                 if not (dkw or dfr or dq)  # or dr)
             ]
@@ -875,8 +999,8 @@ class BaseDataset(torch.utils.data.Dataset):
     def _filter_task_based_criteria(
         self,
         dataset: Dataset,
-        combined_indices: Dict[str, Any],
-    ) -> Tuple[Dataset, Dict[str, Any]]:
+        combined_indices: dict[str, Any],
+    ) -> tuple[Dataset, dict[str, Any]]:
         """Filter out suboptimal/failed trajectories that don't have optimal counterparts with the same task name.
         Also filter out tasks that only have failed/suboptimal trajectories.
 
@@ -908,7 +1032,7 @@ class BaseDataset(torch.utils.data.Dataset):
         indices_to_remove = set()
         tasks_removed = set()
 
-        for idx, (task, quality_label, partial_success) in enumerate(zip(all_tasks, quality_labels, partial_successes)):
+        for idx, (task, _quality_label, partial_success) in enumerate(zip(all_tasks, quality_labels, partial_successes, strict=False)):
             if task is None:
                 # Skip trajectories with None task
                 continue
@@ -948,8 +1072,8 @@ class BaseDataset(torch.utils.data.Dataset):
         return filtered_dataset, filtered_combined_indices
 
     def _update_indices_after_filtering(
-        self, combined_indices: Dict[str, Any], keep_indices: List[int]
-    ) -> Dict[str, Any]:
+        self, combined_indices: dict[str, Any], keep_indices: list[int]
+    ) -> dict[str, Any]:
         """Update combined_indices after filtering the dataset.
 
         Args:
@@ -1035,8 +1159,8 @@ class BaseDataset(torch.utils.data.Dataset):
         return self._resample_dataset_attempt_stats
 
     def _build_paired_human_robot_index(
-        self, combined_indices: Dict[str, Any], cached_is_robot: List[bool]
-    ) -> Dict[str, Dict[str, List[int]]]:
+        self, combined_indices: dict[str, Any], cached_is_robot: list[bool]
+    ) -> dict[str, dict[str, list[int]]]:
         """Build paired_human_robot_by_task index from task_indices by checking is_robot field.
 
         This builds the index after concatenation by iterating through task_indices

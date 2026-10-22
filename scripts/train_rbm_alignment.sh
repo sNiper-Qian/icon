@@ -28,6 +28,7 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
     data.alignment_min_frames=8 \
     data.alignment_max_frames=16 \
     data.alignment_frame_jitter=0.15 \
+    data.alignment_include_language=true \
     data.alignment_image_augmentation=false \
     data.require_same_source_and_view=true \
     data.min_frames_per_trajectory=1 \

@@ -226,6 +226,81 @@ uv run accelerate launch --config_file robometer/configs/distributed/fsdp.yaml t
     logging.save_best.save_every=100
 ```
 
+### Train with cached DTW progress targets
+
+Set `data.progress_pred_type=dtw` and point `data.dtw_label_cache_path` at a completed label cache. The loader linearly interpolates each cached 16-point DTW curve at the frames actually sampled for training. Forward, reverse, and rewind samples therefore receive labels in their sampled temporal order. By default, successful trajectories absent from the strict cache use normalized absolute-time targets; set `data.dtw_cache_miss_policy=mask` to exclude them from progress loss. Failure and suboptimal cache misses remain masked, while explicit fractional `partial_success` endpoint labels are retained.
+
+```bash
+bash scripts/train_rbm_context.sh \
+  data.progress_pred_type=dtw \
+  data.dtw_cache_miss_policy=absolute \
+  'data.dtw_label_cache_path="/data/robometer-v2/logs/rbm_1m_host_alignment_processed_full_parameter_strict_matching/ckpt-eval_loss=-1.0172_step=3250/embedding_cache_rbm_1m_id_16frames_strict/dtw_label_cache_monotonic"'
+```
+
+#### Pair-keyed DTW targets for the exact deterministic training samples
+
+Context selection is a deterministic function of the dataset index. Generate a
+deduplicated manifest for every sample the configured dataset can return without
+decoding videos:
+
+```bash
+export DTW_PAIR_MANIFEST_OUTPUT="${PWD}/artifacts/rbm_context_pairs.jsonl"
+bash scripts/plan_rbm_context_dtw_pairs.sh
+```
+
+Then infer labels only for manifest pairs whose query and context both exist in
+the strict alignment-embedding cache:
+
+```bash
+export DTW_PAIR_MANIFEST="${PWD}/artifacts/rbm_context_pairs.jsonl"
+export RBM_ALIGNMENT_EMBEDDING_CACHE="${PWD}/logs/rbm_1m_host_alignment_processed_full_parameter_strict_matching/ckpt-eval_loss=-1.0172_step=3250/embedding_cache_rbm_1m_id_16frames_strict"
+bash scripts/infer_rbm_pair_dtw_labels_from_cache.sh
+```
+
+To include successful raw trajectories with 5–15 frames, first cache their
+alignment embeddings using every available frame, then pass that cache during
+pair inference. Mixed-length DTW outputs are padded only for storage and record
+their true label lengths; training interpolation ignores the padding.
+
+```bash
+bash scripts/cache_rbm_short_alignment_embeddings.sh
+
+export RBM_SHORT_ALIGNMENT_EMBEDDING_CACHE="${PWD}/logs/rbm_1m_host_alignment_processed_full_parameter_strict_matching/ckpt-eval_loss=-1.0172_step=3250/embedding_cache_rbm_1m_id_short_all_frames"
+bash scripts/infer_rbm_pair_dtw_labels_from_cache.sh
+```
+
+Train with exact `(query_id, context_id)` lookup by setting the generated cache:
+
+```bash
+export DTW_PAIR_LABEL_CACHE="${RBM_ALIGNMENT_EMBEDDING_CACHE}/dtw_pair_label_cache_monotonic"
+bash scripts/train_rbm_context.sh
+```
+
+When the short cache is included, use
+`dtw_pair_label_cache_monotonic_with_short`; the training script prefers that
+completed cache automatically.
+
+For the checkpoint/cache path shown above, `train_rbm_context.sh` also detects
+the completed pair cache automatically, so the export is optional once the
+cache exists locally.
+
+The planner enumerates all deterministic dataset indices, which is a safe
+superset of the shuffled indices reached before `max_steps`. Verify a generated
+cache with the same metadata-only sample stream before training:
+
+```bash
+export DTW_PAIR_LABEL_CACHE="${RBM_ALIGNMENT_EMBEDDING_CACHE}/dtw_pair_label_cache_monotonic"
+export DTW_COVERAGE_AUDIT_OUTPUT="${PWD}/artifacts/rbm_context_dtw_coverage_misses.jsonl"
+bash scripts/audit_rbm_context_dtw_coverage.sh
+```
+
+The audit exits nonzero and writes every missing applicable pair when coverage
+is incomplete. `train_rbm_context.sh` also enables
+`data.dtw_pair_cache_require_hit=true` for pair-keyed caches, so an applicable
+same-task miss can never silently use an absolute or masked fallback. Missing
+context, fractional `partial_success`, failed/suboptimal queries, and intentional
+different-task negative examples remain exempt.
+
 ### Train the DINOv3 + cached-T5 causal model on LIBERO
 
 This model keeps the DINOv3 ViT-S/16+ patch tokens, uses precomputed T5-base task-token embeddings, and trains the lightweight causal fusion transformer and reward heads. Use DDP rather than the Qwen-specific FSDP configuration. The command assumes the T5 cache has already been generated and DINOv3 has been downloaded to `models/dinov3-vits16plus`; omit the `vision_model_id` override to download it from Hugging Face automatically.
@@ -268,6 +343,28 @@ Preprocess a new dataset, LoRA fine-tune from **Robometer-4B** on your own data,
 - **Preprocessing:** Add your dataset to the preprocess config and run the preprocessor; for raw videos (e.g. [MINT-SJTU/RoboFAC-dataset](https://huggingface.co/datasets/MINT-SJTU/RoboFAC-dataset)), convert to RBM format first via `dataset_upload`, then preprocess.
 - **Fine-tuning:** Set `model.use_peft=true` and `training.load_from_checkpoint=robometer/Robometer-4B`, then train on your dataset.
 - **Upload & inference:** Use `robometer/utils/upload_to_hub.py` to push checkpoints; run `scripts/example_inference_local.py` with your Hub model.
+
+**RoboFAC pairing warning:** Do not infer a video's identity from a numbered
+`trajectory_XXXX.mp4` filename. The old ordering-based repair is disabled because
+its metadata checks did not verify video content. Use
+`scripts/rebuild_robofac_verified_pairing.py` with an official source checkout
+and metadata containing `source_path`. It checks annotations, downloads and
+verifies each official source's SHA256, and produces source-keyed videos plus
+per-video provenance. `--selection-manifest` rebuilds only selected queries and
+their exact contexts. `--activate-input` is allowed only for a full rebuild and
+atomically replaces metadata after all videos pass, keeping a backup; the raw
+metadata/index cache then invalidates automatically. Existing processed caches
+must be regenerated separately. For comparable reruns, use
+`scripts/eval_selected_robofac_strict_context.py --pin-manifest-contexts`.
+
+For RoboFAC, `data.require_same_source_and_view=true` additionally requires a
+reviewed camera group bound to the official source path and SHA256 (see
+`robometer/data/robofac_camera_views.py`). Same environment or two unknown views
+are not a match. Unreviewed/mismatched views are excluded from strict-context
+evaluation and alignment pairing. The registry currently covers only the
+explicitly reviewed clips, not the entire dataset. Rebuilding verified videos
+does not by itself certify camera views; expand camera annotations only after
+reviewing fixed scene geometry or obtaining camera calibration metadata.
 
 Full step-by-step: **[FINETUNE_ROBOMETER.md](FINETUNE_ROBOMETER.md)**.
 

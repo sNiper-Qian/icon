@@ -74,11 +74,12 @@ class AlignmentImageAugmenter:
 
 
 class AlignmentBatchCollator(RBMBatchCollator):
-    """Create one image + one progress-token example per frame, with no task text."""
+    """Create one independently encoded image + progress-token example per frame."""
 
     def __init__(
         self,
         *args,
+        alignment_include_language: bool = False,
         alignment_image_augmentation: bool = False,
         alignment_aug_brightness: float = 0.20,
         alignment_aug_contrast: float = 0.20,
@@ -105,6 +106,7 @@ class AlignmentBatchCollator(RBMBatchCollator):
         )
         if "Qwen" not in self.base_model_id:
             raise ValueError("Alignment training currently requires a Qwen vision-language backbone")
+        self.alignment_include_language = bool(alignment_include_language)
         self.image_augmenter = None
         if alignment_image_augmentation:
             self.image_augmenter = AlignmentImageAugmenter(
@@ -156,6 +158,11 @@ class AlignmentBatchCollator(RBMBatchCollator):
                 for frame in frames:
                     image_field, image_extras = self._prepare_frames_for_conversation([frame], prefix="alignment")
                     content = []
+                    if getattr(self, "alignment_include_language", False):
+                        content.append({
+                            "type": "text",
+                            "text": f"The task for the robot is '{trajectory.task}'.",
+                        })
                     self._add_vision_content_to_list(content, image_field, image_extras, add_progress_tokens=True)
                     conversations.append([{"role": "user", "content": content}])
 

@@ -1639,8 +1639,10 @@ def setup_batch_collator(
         "use_multi_image": cfg.data.use_multi_image,
         "prog_pref": cfg.training.predict_pref_progress,
         "use_per_frame_progress_token": getattr(cfg.data, "use_per_frame_progress_token", False),
+        "add_context_progress_tokens": getattr(cfg.data, "add_context_progress_tokens", False),
         "shuffle_progress_frames": cfg.data.shuffle_progress_frames,
         "conditioning_mode": getattr(cfg.data, "conditioning_mode", "language"),
+        "include_language_with_context": getattr(cfg.data, "include_language_with_context", False),
         "language_condition_dropout_prob": getattr(cfg.data, "language_condition_dropout_prob", 0.0),
         "context_condition_dropout_prob": getattr(cfg.data, "context_condition_dropout_prob", 0.0),
         "inference": is_eval,
@@ -1658,6 +1660,7 @@ def setup_batch_collator(
         collator_kwargs.update({
             # Training augmentation is applied to Qwen's packed image batch on the GPU by
             # AlignmentTrainer. Keep the PIL collator path disabled for normal training.
+            "alignment_include_language": getattr(cfg.data, "alignment_include_language", False),
             "alignment_image_augmentation": False,
             "alignment_aug_brightness": getattr(cfg.data, "alignment_aug_brightness", 0.20),
             "alignment_aug_contrast": getattr(cfg.data, "alignment_aug_contrast", 0.20),

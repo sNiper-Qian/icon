@@ -180,6 +180,7 @@ def forward_model(
                 video_grid_thw=batch_inputs.get("video_grid_thw", None),
                 second_per_grid_ts=batch_inputs.get("second_per_grid_ts", None),
                 context_frame_counts=batch_inputs.get("context_frame_counts", None),
+                context_progress_token_counts=batch_inputs.get("context_progress_token_counts", None),
                 text_embeddings=batch_inputs.get("text_embeddings", None),
                 text_attention_mask=batch_inputs.get("text_attention_mask", None),
                 language_condition_used=batch_inputs.get("language_condition_used", None),

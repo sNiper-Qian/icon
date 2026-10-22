@@ -1,31 +1,33 @@
 #!/usr/bin/env python3
-from typing import Optional, Dict, Any, List, Set, Tuple, Union
+import random
+from random import Random
+from typing import Any
 
 import numpy as np
-import random
-import torch
-from random import Random
 from datasets import Dataset
 
 from robometer.configs.experiment_configs import DataConfig
-from robometer.data.datasets.helpers import (
-    load_frames_from_npz,
-    get_segment_indices_with_middle,
-    compute_progress_from_segment,
-    pad_trajectory_to_max_frames_torch,
-    pad_trajectory_to_max_frames_np,
-    compute_success_labels,
-    create_trajectory_from_dict,
-    load_embeddings_from_path,
-    linspace_subsample_frames,
-    convert_continuous_to_discrete_bins,
-)
-from robometer.data.dataset_types import Trajectory
-from robometer.data.datasets.raw_cache import RawVideoFrames
-from robometer.utils.logger import get_logger
 from robometer.data.dataset_category import is_preference_only_ds
+from robometer.data.dataset_types import Trajectory
+from robometer.data.datasets.helpers import (
+    compute_progress_from_segment,
+    compute_success_labels,
+    convert_continuous_to_discrete_bins,
+    create_trajectory_from_dict,
+    get_segment_indices_with_middle,
+    linspace_subsample_frames,
+    load_embeddings_from_path,
+    load_frames_from_npz,
+    pad_trajectory_to_max_frames_np,
+    pad_trajectory_to_max_frames_torch,
+)
+from robometer.data.datasets.raw_cache import RawVideoFrames
+from robometer.data.dtw_label_cache import load_dtw_label_cache
+from robometer.utils.logger import get_logger
 
 logger = get_logger()
+
+_FAILED_QUALITY_LABELS = frozenset({"failure", "failed", "suboptimal"})
 
 
 class RBMBaseSampler:
@@ -35,8 +37,8 @@ class RBMBaseSampler:
         self,
         config: DataConfig,
         dataset: Dataset,
-        combined_indices: Dict[str, Any],
-        dataset_success_cutoff_map: Optional[Dict[str, float]] = None,
+        combined_indices: dict[str, Any],
+        dataset_success_cutoff_map: dict[str, float] | None = None,
         verbose: bool = True,
         random_seed: int = 42,
         pad_frames: bool = True,
@@ -57,8 +59,24 @@ class RBMBaseSampler:
         self.dataset_success_cutoff_map = dataset_success_cutoff_map or {}
         self._local_random = Random(random_seed)
         self.pad_frames = pad_frames
-        self._cached_ids = self.dataset["id"]
-        self._cached_is_robot = self.dataset["is_robot"]
+        self._cached_ids = getattr(self.dataset, "_robometer_cached_ids", None)
+        if self._cached_ids is None:
+            self._cached_ids = list(self.dataset["id"])
+        self._cached_is_robot = getattr(self.dataset, "_robometer_cached_is_robot", None)
+        if self._cached_is_robot is None:
+            self._cached_is_robot = list(self.dataset["is_robot"])
+        self._dtw_label_cache = None
+        if self.config.progress_pred_type == "dtw":
+            cache_path = getattr(self.config, "dtw_label_cache_path", None)
+            if not cache_path:
+                raise ValueError(
+                    "data.dtw_label_cache_path is required when data.progress_pred_type=dtw"
+                )
+            self._dtw_label_cache = load_dtw_label_cache(str(cache_path))
+            if self._dtw_label_cache.pair_keyed and self.config.conditioning_mode != "language_context":
+                raise ValueError(
+                    "A pair-keyed DTW cache requires data.conditioning_mode=language_context"
+                )
 
         # Build indices from combined_indices
         self._build_indices(combined_indices)
@@ -84,22 +102,115 @@ class RBMBaseSampler:
         # Build mapping from data source -> available task instructions
         self._build_tasks_by_data_source()
 
+    def apply_pair_dtw_label(
+        self,
+        trajectory: Trajectory,
+        context_trajectory_id: str | None,
+        context_task: str | None = None,
+    ) -> Trajectory:
+        """Resolve a deferred pair-keyed DTW target after context selection."""
+        cache = self._dtw_label_cache
+        metadata = dict(trajectory.metadata or {})
+        if cache is None or not cache.pair_keyed or not metadata.get("dtw_pair_pending", False):
+            return trajectory
+
+        # These cases intentionally do not request a pair label. A missing
+        # context is an allowed fallback, while DIFFERENT_TASK negatives keep
+        # the all-zero progress target constructed by the preference sampler.
+        no_context = context_trajectory_id is None
+        different_task = context_task is not None and trajectory.task != context_task
+        if no_context or different_task:
+            metadata["dtw_cache_hit"] = None
+            metadata["dtw_context_trajectory_id"] = context_trajectory_id
+            metadata["dtw_fallback_reason"] = (
+                "no_context" if no_context else "different_task_zero_target"
+            )
+            metadata.pop("dtw_pair_pending", None)
+            updates = {"metadata": metadata}
+            if no_context:
+                cache_miss_policy = getattr(self.config, "dtw_cache_miss_policy", "absolute")
+                partial_success = trajectory.partial_success
+                is_full_success = isinstance(partial_success, (int, float)) and abs(
+                    float(partial_success) - 1.0
+                ) <= 1e-6
+                updates["progress_label_valid"] = cache_miss_policy == "absolute" and (
+                    trajectory.quality_label == "successful" or is_full_success
+                )
+            return trajectory.model_copy(update=updates)
+
+        source_length = int(metadata["dtw_source_length"])
+        frame_indices = [int(index) for index in metadata["dtw_frame_indices"]]
+        target_progress = cache.interpolate(
+            trajectory_id=trajectory.id,
+            context_trajectory_id=context_trajectory_id,
+            source_length=source_length,
+            frame_indices=frame_indices,
+        )
+        cache_hit = target_progress is not None
+        progress_label_valid = trajectory.progress_label_valid
+        success_label = trajectory.success_label
+
+        if cache_hit:
+            success_label = compute_success_labels(
+                target_progress=target_progress,
+                data_source=trajectory.data_source,
+                dataset_success_percent=self.dataset_success_cutoff_map,
+                max_success=self.config.max_success,
+                quality_label=trajectory.quality_label,
+            )
+            if self.config.progress_loss_type.lower() == "discrete":
+                target_progress = convert_continuous_to_discrete_bins(
+                    target_progress, self.config.progress_discrete_bins
+                )
+            progress_label_valid = True
+        else:
+            failed_query = trajectory.quality_label in _FAILED_QUALITY_LABELS
+            if getattr(self.config, "dtw_pair_cache_require_hit", False) and not failed_query:
+                raise RuntimeError(
+                    "Required query-context DTW label is missing from the pair cache: "
+                    f"query={trajectory.id!r}, context={context_trajectory_id!r}, "
+                    f"task={trajectory.task!r}. Run scripts/audit_rbm_context_dtw_coverage.sh "
+                    "before training and complete the reported cache misses."
+                )
+            cache_miss_policy = getattr(self.config, "dtw_cache_miss_policy", "absolute")
+            is_successful = trajectory.quality_label == "successful"
+            partial_success = trajectory.partial_success
+            is_full_success = isinstance(partial_success, (int, float)) and abs(float(partial_success) - 1.0) <= 1e-6
+            progress_label_valid = cache_miss_policy == "absolute" and (is_successful or is_full_success)
+            target_progress = trajectory.target_progress
+            if failed_query:
+                metadata["dtw_fallback_reason"] = "failed_query_cache_miss"
+
+        metadata["dtw_cache_hit"] = cache_hit
+        metadata["dtw_context_trajectory_id"] = context_trajectory_id
+        metadata.pop("dtw_pair_pending", None)
+        return trajectory.model_copy(
+            update={
+                "target_progress": target_progress,
+                "progress_label_valid": progress_label_valid,
+                "success_label": success_label,
+                "metadata": metadata,
+            }
+        )
+
     def _build_tasks_by_data_source(self):
         """Cache mapping from data_source to available task instructions."""
-        self.tasks_by_data_source: Dict[str, List[str]] = {}
+        self.tasks_by_data_source: dict[str, list[str]] = {}
 
         all_tasks = self.dataset["task"]
         all_sources = self.dataset["data_source"]
 
-        source_to_tasks: Dict[str, Set[str]] = {}
-        for task, source in zip(all_tasks, all_sources):
+        source_to_tasks: dict[str, set[str]] = {}
+        for task, source in zip(all_tasks, all_sources, strict=False):
             if task is None or source is None:
                 continue
             if source not in source_to_tasks:
                 source_to_tasks[source] = set()
             source_to_tasks[source].add(task)
 
-        self.tasks_by_data_source = {source: list(tasks) for source, tasks in source_to_tasks.items()}
+        # Set iteration depends on PYTHONHASHSEED. Sorting is required so an
+        # offline pair plan and a later training process make identical choices.
+        self.tasks_by_data_source = {source: sorted(tasks) for source, tasks in source_to_tasks.items()}
 
     def _generate_sample(self, item):
         """Generate a sample from an item.
@@ -475,8 +586,8 @@ class RBMBaseSampler:
         return result
 
     def _get_subsample_indices(
-        self, data, direction: str = "bidirectional", max_frames: int = None
-    ) -> Optional[Tuple[int, int, int]]:
+        self, data, direction: str = "bidirectional", max_frames: int | None = None
+    ) -> tuple[int, int, int] | None:
         """Get start, middle, and end indices for subsample strategy.
 
         Samples three random frames from the trajectory. The relationship between indices
@@ -578,8 +689,8 @@ class RBMBaseSampler:
         self,
         traj: dict | Trajectory,
         subsample_strategy: str | None = None,
-        frame_indices: List[int] | None = None,
-        metadata: Dict[str, Any] | None = None,
+        frame_indices: list[int] | None = None,
+        metadata: dict[str, Any] | None = None,
         pad_frames: bool = True,
         truncate_to_max_frames: bool = True,
     ) -> Trajectory:
@@ -690,20 +801,91 @@ class RBMBaseSampler:
             # No subsampling strategy or indices provided - use all frames
             indices = list(range(num_frames_total))
 
+        # Select the final uniform positions before lazy raw-video access.  The
+        # previous order decoded every frame in a long prefix and discarded all
+        # but max_frames immediately afterward.
+        if truncate_to_max_frames and len(indices) > self.config.max_frames:
+            selected_positions = np.rint(
+                np.linspace(0, len(indices) - 1, self.config.max_frames)
+            ).astype(int).tolist()
+            selected_positions[0] = 0
+            selected_positions[-1] = len(indices) - 1
+            indices = [indices[position] for position in selected_positions]
+
         # Extract data using indices
         subsampled = data[indices]
 
         # Get partial_success early to pass to compute_progress_from_segment
         partial_success = traj.get("partial_success")
 
-        # Compute progress
-        target_progress = compute_progress_from_segment(
-            num_frames_total=num_frames_total,
-            frame_indices=indices,
-            progress_pred_type=self.config.progress_pred_type,
-            success_cutoff=success_cutoff,
-            partial_success=partial_success,
-        )
+        # Compute progress. DTW supervision exists only for successful strict-match
+        # trajectories. Successful cache misses can fall back to normalized
+        # absolute-time targets or be masked, according to dtw_cache_miss_policy.
+        # Partial-success endpoint labels remain supervised exactly as before
+        # because they carry explicit annotations rather than DTW labels.
+        progress_label_valid = True
+        dtw_cache_hit = None
+        dtw_pair_pending = False
+        if self.config.progress_pred_type == "dtw":
+            if self._dtw_label_cache is None:
+                raise RuntimeError("DTW label cache was not initialized")
+            # A fractional partial_success value is an explicit endpoint label;
+            # do not replace it with an endpoint-calibrated DTW curve ending at 1.
+            use_partial_success_label = (
+                partial_success is not None and abs(float(partial_success) - 1.0) > 1e-6
+            )
+            if use_partial_success_label:
+                target_progress = compute_progress_from_segment(
+                    num_frames_total=num_frames_total,
+                    frame_indices=indices,
+                    progress_pred_type="absolute_wrt_total_frames",
+                    success_cutoff=success_cutoff,
+                    partial_success=partial_success,
+                )
+                dtw_cache_hit = False
+            elif self._dtw_label_cache.pair_keyed:
+                # Context is selected by BaseDataset only after this trajectory is
+                # constructed. Keep the absolute target as a temporary fallback;
+                # BaseDataset replaces it from the exact pair cache before return.
+                target_progress = compute_progress_from_segment(
+                    num_frames_total=num_frames_total,
+                    frame_indices=indices,
+                    progress_pred_type="absolute_wrt_total_frames",
+                    success_cutoff=success_cutoff,
+                    partial_success=partial_success,
+                )
+                dtw_pair_pending = True
+            else:
+                target_progress = self._dtw_label_cache.interpolate(
+                    trajectory_id=traj.get("id"),
+                    source_length=num_frames_total,
+                    frame_indices=indices,
+                )
+                dtw_cache_hit = target_progress is not None
+                if target_progress is None:
+                    target_progress = compute_progress_from_segment(
+                        num_frames_total=num_frames_total,
+                        frame_indices=indices,
+                        progress_pred_type="absolute_wrt_total_frames",
+                        success_cutoff=success_cutoff,
+                        partial_success=partial_success,
+                    )
+                    cache_miss_policy = getattr(self.config, "dtw_cache_miss_policy", "absolute")
+                    is_successful = traj.get("quality_label") == "successful"
+                    is_full_success = (
+                        partial_success is not None and abs(float(partial_success) - 1.0) <= 1e-6
+                    )
+                    progress_label_valid = cache_miss_policy == "absolute" and (
+                        is_successful or is_full_success
+                    )
+        else:
+            target_progress = compute_progress_from_segment(
+                num_frames_total=num_frames_total,
+                frame_indices=indices,
+                progress_pred_type=self.config.progress_pred_type,
+                success_cutoff=success_cutoff,
+                partial_success=partial_success,
+            )
 
         # Subsample uniformly if needed (if we have more frames than max_frames)
         current_frame_count = len(subsampled) if hasattr(subsampled, "__len__") else subsampled.shape[0]
@@ -724,6 +906,10 @@ class RBMBaseSampler:
                 subsampled, target_progress = pad_trajectory_to_max_frames_np(
                     subsampled, target_progress, self.config.max_frames
                 )
+
+        dtw_frame_indices = list(indices)
+        if dtw_pair_pending and len(dtw_frame_indices) < len(subsampled):
+            dtw_frame_indices.extend([dtw_frame_indices[-1]] * (len(subsampled) - len(dtw_frame_indices)))
 
         # Create predict_last_frame_mask: mark the last frame if partial_success < 1.0
         # If predict_last_frame_partial_progress is True and partial_success < 1.0 and the last original frame is in the subsampled indices,
@@ -750,7 +936,7 @@ class RBMBaseSampler:
                     predict_last_frame_mask = [0.0] * final_frame_count
 
         # Update frames_shape
-        frames_shape = subsampled.shape if hasattr(subsampled, "shape") else tuple()
+        frames_shape = subsampled.shape if hasattr(subsampled, "shape") else ()
 
         # Set frames or video_embeddings
         if self.config.load_embeddings:
@@ -775,6 +961,20 @@ class RBMBaseSampler:
                 )[0]
             target_progress = convert_continuous_to_discrete_bins(target_progress, self.config.progress_discrete_bins)
 
+        trajectory_metadata = metadata
+        if dtw_pair_pending:
+            trajectory_metadata = dict(metadata or {})
+            trajectory_metadata.update(
+                {
+                    "dtw_pair_pending": True,
+                    "dtw_source_length": num_frames_total,
+                    "dtw_frame_indices": dtw_frame_indices,
+                }
+            )
+        elif dtw_cache_hit is not None:
+            trajectory_metadata = dict(metadata or {})
+            trajectory_metadata["dtw_cache_hit"] = dtw_cache_hit
+
         trajectory = create_trajectory_from_dict(
             traj,
             overrides={
@@ -783,10 +983,11 @@ class RBMBaseSampler:
                 "video_embeddings": video_embeddings,
                 "text_embedding": text_embedding,
                 "target_progress": target_progress,
+                "progress_label_valid": progress_label_valid,
                 "success_label": success_label,
                 "partial_success": partial_success,
                 "predict_last_frame_mask": predict_last_frame_mask,
-                "metadata": metadata,
+                "metadata": trajectory_metadata,
             },
         )
         return trajectory

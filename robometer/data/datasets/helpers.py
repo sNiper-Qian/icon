@@ -1,8 +1,10 @@
 from math import e, floor, ceil
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional, Union, Any
+import errno
 import os
 import random
+import time
 from enum import Enum
 
 import decord
@@ -11,6 +13,59 @@ import json
 import torch
 from robometer.utils.distributed import rank_0_print
 from robometer.data.dataset_types import Trajectory
+
+
+_TRANSIENT_IO_ERRNOS = {
+    errno.EAGAIN,
+    errno.EINTR,
+    errno.EIO,
+    errno.ESTALE,
+    errno.ETIMEDOUT,
+}
+_IO_MAX_ATTEMPTS = 4
+_IO_RETRY_BASE_DELAY_SECONDS = 0.25
+_IO_RETRY_MAX_DELAY_SECONDS = 2.0
+
+# Backward-compatible aliases used by the frame-loading path and its tests.
+_TRANSIENT_NPZ_ERRNOS = _TRANSIENT_IO_ERRNOS
+_NPZ_LOAD_MAX_ATTEMPTS = _IO_MAX_ATTEMPTS
+_NPZ_LOAD_RETRY_BASE_DELAY_SECONDS = _IO_RETRY_BASE_DELAY_SECONDS
+_NPZ_LOAD_RETRY_MAX_DELAY_SECONDS = _IO_RETRY_MAX_DELAY_SECONDS
+
+
+def retry_transient_io(operation, description: str):
+    """Retry an I/O operation when a shared filesystem reports a transient errno."""
+    for attempt in range(1, _IO_MAX_ATTEMPTS + 1):
+        try:
+            return operation()
+        except OSError as error:
+            if error.errno not in _TRANSIENT_IO_ERRNOS or attempt >= _IO_MAX_ATTEMPTS:
+                raise
+            delay = min(
+                _IO_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1)),
+                _IO_RETRY_MAX_DELAY_SECONDS,
+            )
+            rank_0_print(
+                f"Transient error while {description} "
+                f"(attempt {attempt}/{_IO_MAX_ATTEMPTS}): {error}; "
+                f"retrying in {delay:.2f}s"
+            )
+            time.sleep(delay)
+    raise AssertionError("Transient I/O retry loop exited unexpectedly")
+
+
+def load_json_with_retries(path: str) -> Any:
+    """Read a JSON metadata file with transient shared-filesystem retries."""
+    def read_json():
+        with open(path) as handle:
+            return json.load(handle)
+
+    return retry_transient_io(read_json, f"reading metadata {path}")
+
+
+def listdir_with_retries(path: str) -> list[str]:
+    """List a processed-data directory with transient shared-filesystem retries."""
+    return retry_transient_io(lambda: os.listdir(path), f"listing directory {path}")
 
 
 class DataGenStrat(Enum):
@@ -174,23 +229,49 @@ def load_frames_from_npz(npz_filepath: str) -> np.ndarray:
 
     npz_filepath = _resolve_processed_artifact_path(npz_filepath)
 
-    if not os.path.exists(npz_filepath):
-        raise ValueError(f"NPZ file not found: {npz_filepath}")
+    for attempt in range(1, _NPZ_LOAD_MAX_ATTEMPTS + 1):
+        try:
+            # Do not reject the path with an os.path.exists() preflight here.
+            # Network filesystems such as JuiceFS can transiently return a
+            # false negative for the metadata lookup even though opening the
+            # file immediately afterwards succeeds.
+            # np.load reads array members lazily, so access frames and shape
+            # inside the context to keep all transient I/O covered by retries.
+            with np.load(npz_filepath) as data:
+                frames = data["frames"]
+                if "shape" in data:
+                    expected_shape = tuple(data["shape"])
+                    if frames.shape != expected_shape:
+                        rank_0_print(
+                            f"Warning: Loaded frames shape {frames.shape} "
+                            f"doesn't match expected {expected_shape}"
+                        )
+                return frames
+        except OSError as error:
+            # ENOENT can also be transient on a shared filesystem. A genuinely
+            # missing archive still fails after the bounded retry window.
+            is_transient = error.errno in _TRANSIENT_NPZ_ERRNOS or error.errno == errno.ENOENT
+            if is_transient and attempt < _NPZ_LOAD_MAX_ATTEMPTS:
+                delay = min(
+                    _NPZ_LOAD_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1)),
+                    _NPZ_LOAD_RETRY_MAX_DELAY_SECONDS,
+                )
+                rank_0_print(
+                    f"Transient error loading frames from {npz_filepath} "
+                    f"(attempt {attempt}/{_NPZ_LOAD_MAX_ATTEMPTS}): {error}; "
+                    f"retrying in {delay:.2f}s"
+                )
+                time.sleep(delay)
+                continue
+            rank_0_print(f"Error loading frames from {npz_filepath}: {error}")
+            raise RuntimeError(f"Failed to load frames from {npz_filepath}: {error}") from error
+        except Exception as error:
+            # Corrupt archives, missing keys, and shape/format errors are not
+            # transient storage failures and should fail immediately.
+            rank_0_print(f"Error loading frames from {npz_filepath}: {error}")
+            raise RuntimeError(f"Failed to load frames from {npz_filepath}: {error}") from error
 
-    try:
-        # Load frames from npz file
-        with np.load(npz_filepath) as data:
-            frames = data["frames"]
-            # Verify the data structure
-            if "shape" in data:
-                expected_shape = tuple(data["shape"])
-                if frames.shape != expected_shape:
-                    rank_0_print(f"Warning: Loaded frames shape {frames.shape} doesn't match expected {expected_shape}")
-
-            return frames
-    except Exception as e:
-        rank_0_print(f"Error loading frames from {npz_filepath}: {e}")
-        raise RuntimeError(f"Failed to load frames from {npz_filepath}: {e}")
+    raise AssertionError("NPZ retry loop exited unexpectedly")
 
 
 def load_frames_from_path(filepath: str, video_frame_cap: int = 32) -> np.ndarray:
@@ -744,14 +825,15 @@ def show_available_datasets(config=None):
 
     # List all subdirectories (individual dataset caches)
     if os.path.exists(cache_dir):
-        subdirs = [d for d in os.listdir(cache_dir) if os.path.isdir(os.path.join(cache_dir, d))]
+        subdirs = [
+            d for d in listdir_with_retries(cache_dir) if os.path.isdir(os.path.join(cache_dir, d))
+        ]
         if subdirs:
             for subdir in sorted(subdirs):
                 # Try to load dataset info
                 info_file = os.path.join(cache_dir, subdir, "dataset_info.json")
                 if os.path.exists(info_file):
-                    with open(info_file) as f:
-                        info = json.load(f)
+                    info = load_json_with_retries(info_file)
                     dataset_path = info.get("dataset_path", "unknown")
                     subset = info.get("subset", "unknown")
                     trajectories = info.get("total_trajectories", 0)

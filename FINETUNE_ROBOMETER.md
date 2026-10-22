@@ -107,7 +107,7 @@ data.context_condition_dropout_prob=0.1 \
 data.context_frames=16
 ```
 
-For each sample, training selects a different trajectory with the exact same task from any loaded data source. It samples exactly `context_frames` evenly spaced context frames with a new random temporal offset; short trajectories repeat frames as needed. Language and context are dropped independently; if both dropout draws fire, one condition is restored. If no distinct same-task trajectory exists, the language instruction is always retained.
+For each sample, training selects a different trajectory with the exact same task from any loaded data source. It deterministically samples exactly `context_frames` evenly spaced context frames spanning the first and last frames; short trajectories repeat frames as needed. Language and context are dropped independently; if both dropout draws fire, one condition is restored. If no distinct same-task trajectory exists, the language instruction is always retained.
 
 ### Full fine-tuning (no PEFT)
 

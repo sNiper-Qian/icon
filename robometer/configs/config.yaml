@@ -94,14 +94,16 @@ data:
 
   # Set to "language_context" to condition on a different trajectory with the same task.
   conditioning_mode: "language"
+  include_language_with_context: false  # Always include task language when context frames are used
   language_condition_dropout_prob: 0.0
   context_condition_dropout_prob: 0.0
-  context_frames: 8  # Always sample this many evenly spaced context frames with a random offset
+  context_frames: 8  # Always sample this many deterministic, evenly spaced context frames
   require_same_source_and_view: false  # Restrict pairs to the same source and inferred camera view
   alignment_num_frames: 24  # Legacy fixed-count fallback for old configs/checkpoints
   alignment_min_frames: 16
   alignment_max_frames: 32
   alignment_frame_jitter: 0.15
+  alignment_include_language: false  # Prepend task language before each alignment frame
   alignment_image_augmentation: true
   alignment_aug_brightness: 0.20
   alignment_aug_contrast: 0.20
@@ -134,7 +136,10 @@ data:
   dataloader_num_workers: 8
   dataloader_persistent_workers: True
 
-  progress_pred_type: "absolute_first_frame" # "absolute_first_frame", "relative_first_frame", or "absolute_wrt_total_frames"
+  progress_pred_type: "absolute_first_frame" # "absolute_first_frame", "relative_first_frame", "absolute_wrt_total_frames", or "dtw"
+  dtw_label_cache_path: null  # Required for progress_pred_type=dtw
+  dtw_cache_miss_policy: "absolute"  # "absolute" supervises successful cache misses with absolute time; "mask" ignores them
+  dtw_pair_cache_require_hit: false  # fail on applicable successful query-context misses; failed/no-context/partial cases remain allowed
 
   # Partial success threshold (for datasets with partial_success like RoboArena and RoboReward)
   partial_success_threshold: 0.2  # Minimum difference in partial_success between chosen and rejected trajectories
@@ -149,6 +154,7 @@ data:
   progress_discrete_bins: ${loss.progress_discrete_bins}  # Number of discrete bins for progress when using discrete loss
 
   use_per_frame_progress_token: ${model.use_per_frame_progress_token}
+  add_context_progress_tokens: false  # Add <|prog_token|> after context frames; exclude them from direct supervision
   predict_last_frame_partial_progress: False 
   
 # =====================================================================================

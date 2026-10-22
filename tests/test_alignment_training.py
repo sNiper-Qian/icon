@@ -94,6 +94,19 @@ def test_original_trainer_still_selects_original_batch_collator():
     assert not hasattr(collator, "image_augmenter")
 
 
+def test_alignment_language_option_is_forwarded_to_alignment_collator():
+    config = ExperimentConfig()
+    config.trainer_cls = "alignment"
+    config.model.base_model_id = "Qwen/Qwen2.5-VL-test"
+    config.model.model_type = "default"
+    config.data.alignment_include_language = True
+
+    collator = setup_batch_collator(SimpleNamespace(), None, config)
+
+    assert type(collator) is AlignmentBatchCollator
+    assert collator.alignment_include_language is True
+
+
 def test_endpoint_jittered_sampling_is_fixed_ordered_and_endpoint_preserving():
     indices = endpoint_jittered_subsample_indices(101, 24, 0.15, random.Random(7))
     assert len(indices) == 24
@@ -259,6 +272,8 @@ def test_alignment_pair_can_require_same_source_and_camera_view(monkeypatch):
         item("b", "source-a", "exterior"),
         item("wrong-view", "source-a", "wrist"),
         item("wrong-source", "source-b", "exterior"),
+        item("unverified-robofac-a", "simulation_data/success_data", "unknown"),
+        item("unverified-robofac-b", "simulation_data/success_data", "unknown"),
     ]
     indices = list(range(len(items)))
     combined_indices = {
@@ -435,6 +450,36 @@ def test_alignment_collator_builds_one_task_free_sequence_per_frame():
         assert content[1]["text"] == "<|prog_token|>"
 
 
+def test_alignment_collator_prepends_task_language_before_each_frame():
+    collator = AlignmentBatchCollator.__new__(AlignmentBatchCollator)
+    collator.processor = SimpleNamespace(tokenizer=_Tokenizer())
+    collator.base_model_id = "Qwen/Qwen3-VL-4B-Instruct"
+    collator.use_multi_image = True
+    collator.use_per_frame_progress_token = True
+    collator.alignment_include_language = True
+    collator._prepare_frames_for_conversation = lambda frames, prefix: (frames, {})
+    captured = []
+
+    def fake_process(conversations):
+        captured.extend(conversations)
+        return {"input_ids": torch.tensor([[1, 99, 2]] * len(conversations))}
+
+    collator._process_conversation = fake_process
+    sample = AlignmentSample(
+        trajectory_a=_alignment_trajectory("a", "put the cup on the plate"),
+        trajectory_b=_alignment_trajectory("b", "put the cup on the plate"),
+    )
+
+    collator([sample])
+
+    assert len(captured) == 6
+    for conversation in captured:
+        content = conversation[0]["content"]
+        assert [entry["type"] for entry in content] == ["text", "image", "text"]
+        assert content[0]["text"] == "The task for the robot is 'put the cup on the plate'."
+        assert content[2]["text"] == "<|prog_token|>"
+
+
 def test_alignment_collator_augments_training_frames_but_not_evaluation_frames():
     collator = AlignmentBatchCollator.__new__(AlignmentBatchCollator)
     collator.processor = SimpleNamespace(tokenizer=_Tokenizer())
@@ -479,19 +524,24 @@ def test_alignment_projection_uses_progress_token_hidden_state_without_progress_
     model.base_model_id = "Qwen/Qwen3-VL-4B-Instruct"
     model.processor = SimpleNamespace(tokenizer=_Tokenizer())
     model.alignment_projection = nn.Linear(6, 4, bias=False)
+    with torch.no_grad():
+        model.alignment_projection.weight.zero_()
+        model.alignment_projection.weight[:, :4] = torch.eye(4)
 
     class _ForbiddenProgressHead(nn.Module):
         def forward(self, _inputs):
             raise AssertionError("The progress head must not run during alignment")
 
     model.progress_head = _ForbiddenProgressHead()
-    hidden = torch.randn(2, 5, 6)
+    hidden = torch.arange(2 * 5 * 6, dtype=torch.float32).reshape(2, 5, 6)
     input_ids = torch.tensor([[1, 99, 2, 0, 0], [1, 3, 99, 2, 0]])
 
     output = model._alignment_output(hidden, input_ids)
 
     assert output.alignment_embeddings.shape == (2, 4)
-    torch.testing.assert_close(output.alignment_embeddings.norm(dim=-1), torch.ones(2))
+    selected_progress_states = torch.stack([hidden[0, 1], hidden[1, 2]])
+    expected = F.normalize(model.alignment_projection(selected_progress_states), p=2, dim=-1)
+    torch.testing.assert_close(output.alignment_embeddings, expected)
 
 
 def test_smooth_dtw_supports_unequal_lengths_and_normalizes_rows():

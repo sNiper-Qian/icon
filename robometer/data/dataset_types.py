@@ -33,6 +33,9 @@ class Trajectory(BaseModel):
     # Progress and metadata
     # Can be List[float] for continuous progress, np.ndarray, or List[np.ndarray] for C51 discrete distributions
     target_progress: Optional[Union[List[float], List[torch.Tensor], torch.Tensor, None]] = None
+    # False when this trajectory has no valid progress target. For DTW cache
+    # misses this depends on dtw_cache_miss_policy and trajectory annotations.
+    progress_label_valid: bool = True
     partial_success: Optional[Union[float, torch.Tensor]] = None  # float for continuous, Tensor for C51 discrete
     success_label: Optional[List[float]] = None  # Success labels for each frame (1.0 for success, 0.0 for failure)
     predict_last_frame_mask: Optional[List[float]] = (

@@ -158,6 +158,10 @@ class RBMConfig:
         default=32,
         metadata={"help": "Batch size for RBM/ReWiND model inference"},
     )
+    decode_workers: int = field(
+        default=1,
+        metadata={"help": "Parallel workers used to decode evaluation samples"},
+    )
 
 
 @dataclass
@@ -241,6 +245,14 @@ class BaselineEvalConfig:
     max_frames: int = field(
         default=15,
         metadata={"help": "Maximum frames for models (used by GVL and potentially others)"},
+    )
+    dataset_backend_override: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional RBM evaluation backend override: 'processed' or 'raw'"},
+    )
+    require_same_source_and_view_override: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Optional RBM context-matching override for evaluation"},
     )
 
     # Custom evaluation configuration

@@ -38,11 +38,13 @@ import hashlib
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Optional, Dict, Any, List, Union
 from datetime import datetime
 
 import numpy as np
+import torch
 from PIL import Image
 import matplotlib.pyplot as plt
 import imageio
@@ -170,7 +172,10 @@ def _create_plot_with_video_gif(
 
 def _make_json_serializable(obj: Any) -> Any:
     """Convert numpy types and other non-serializable objects to JSON-serializable types."""
-    if isinstance(obj, (np.integer, np.int64, np.int32)):
+    if isinstance(obj, torch.Tensor):
+        value = obj.detach().cpu()
+        return value.item() if value.numel() == 1 else value.tolist()
+    elif isinstance(obj, (np.integer, np.int64, np.int32)):
         return int(obj)
     elif isinstance(obj, (np.floating, np.float64, np.float32)):
         return float(obj)
@@ -355,6 +360,7 @@ def process_batched_rbm_samples(
     dataset,
     model: RBMModel,
     batch_size: int = 32,
+    decode_workers: int = 1,
 ) -> List[Dict[str, Any]]:
     """Process RBM/ReWiND samples using batched computation with minibatching.
 
@@ -368,26 +374,51 @@ def process_batched_rbm_samples(
     """
     dataset_len = len(dataset)
 
-    # Group indices by sample type (iterate once, only storing indices)
+    # Custom-evaluation samplers are homogeneous. Inspecting every item here
+    # would decode every raw video once before inference and roughly double
+    # raw-backend evaluation I/O.
     progress_indices = []
     preference_indices = []
-
-    for i in range(dataset_len):
-        sample = dataset[i]
-        if isinstance(sample, ProgressSample):
-            progress_indices.append(i)
-        elif isinstance(sample, PreferenceSample):
-            preference_indices.append(i)
+    if dataset_len:
+        first_sample = dataset[0]
+        if isinstance(first_sample, ProgressSample):
+            progress_indices = list(range(dataset_len))
+        elif isinstance(first_sample, PreferenceSample):
+            preference_indices = list(range(dataset_len))
         else:
-            logger.warning(f"Unknown sample type: {type(sample)}")
+            raise TypeError(f"Unknown custom-evaluation sample type: {type(first_sample)}")
 
     results = []
+
+    def load_batch(batch_indices):
+        if decode_workers <= 1:
+            return [dataset[i] for i in batch_indices]
+        with ThreadPoolExecutor(max_workers=min(decode_workers, len(batch_indices))) as executor:
+            return list(executor.map(dataset.__getitem__, batch_indices))
+
+    progress_loss_type = getattr(model.exp_config.data, "progress_loss_type", "l2")
+    progress_discrete_bins = int(getattr(model.exp_config.data, "progress_discrete_bins", 10))
+
+    def normalize_target_progress(target_progress):
+        """Match discrete RBM labels to the continuous predictions returned by RBMModel."""
+        target = np.asarray(target_progress)
+        if progress_loss_type != "discrete":
+            return target
+
+        if target.ndim > 0 and target.shape[-1] == progress_discrete_bins:
+            bin_centers = np.linspace(0.0, 1.0, progress_discrete_bins, dtype=np.float32)
+            return np.sum(target * bin_centers, axis=-1)
+
+        if np.issubdtype(target.dtype, np.integer):
+            return target.astype(np.float32) / max(progress_discrete_bins - 1, 1)
+
+        return target
 
     # Process progress samples in minibatches
     if progress_indices:
         for batch_start in tqdm(range(0, len(progress_indices), batch_size), desc="Processing progress batches"):
             batch_indices = progress_indices[batch_start : batch_start + batch_size]
-            batch = [dataset[i] for i in batch_indices]
+            batch = load_batch(batch_indices)
             progress_preds = model.compute_batched_progress(batch)
             for sample, progress_pred in zip(batch, progress_preds):
                 traj = sample.trajectory
@@ -409,7 +440,7 @@ def process_batched_rbm_samples(
                     "id": traj.id,
                     "video_path": metadata.get("video_path"),
                     "partial_success": traj.partial_success,
-                    "target_progress": np.array(traj.target_progress),
+                    "target_progress": normalize_target_progress(traj.target_progress),
                     "quality_label": traj.quality_label,
                 }
                 results.append(result)
@@ -418,7 +449,7 @@ def process_batched_rbm_samples(
     if preference_indices:
         for batch_start in tqdm(range(0, len(preference_indices), batch_size), desc="Processing preference batches"):
             batch_indices = preference_indices[batch_start : batch_start + batch_size]
-            batch = [dataset[i] for i in batch_indices]
+            batch = load_batch(batch_indices)
             preference_results = model.compute_batched_preference(batch)
             for sample, result in zip(batch, preference_results):
                 chosen_traj = sample.chosen_trajectory
@@ -498,6 +529,26 @@ def run_baseline_evaluation(cfg: BaselineEvalConfig, base_data_cfg: DataConfig) 
         if not cfg.model_path:
             raise ValueError("model_path is required for RBM/ReWiND reward model")
         model = RBMModel(checkpoint_path=cfg.model_path)
+        # Use the trained model's data/prompt configuration. This is essential
+        # for context-conditioned checkpoints; the generic baseline defaults
+        # otherwise construct language-only samples with a different frame cap.
+        base_data_cfg = copy.deepcopy(model.exp_config.data)
+        # Evaluation targets must remain independent ground truth rather than
+        # labels produced by the training alignment checkpoint.
+        base_data_cfg.progress_pred_type = "absolute_wrt_total_frames"
+        base_data_cfg.dtw_label_cache_path = None
+        base_data_cfg.dtw_pair_cache_require_hit = False
+        if cfg.dataset_backend_override is not None:
+            if cfg.dataset_backend_override not in {"processed", "raw"}:
+                raise ValueError(
+                    "dataset_backend_override must be either 'processed' or 'raw', "
+                    f"got {cfg.dataset_backend_override!r}"
+                )
+            base_data_cfg.dataset_backend = cfg.dataset_backend_override
+            if cfg.dataset_backend_override == "raw":
+                base_data_cfg.load_embeddings = False
+        if cfg.require_same_source_and_view_override is not None:
+            base_data_cfg.require_same_source_and_view = cfg.require_same_source_and_view_override
     else:
         raise ValueError(
             f"Unknown reward_model: {cfg.reward_model}. Must be 'rlvlmf', 'gvl', 'vlac', 'robodopamine', 'topreward', 'roboreward', 'rbm', or 'rewind'"
@@ -556,6 +607,11 @@ def run_baseline_evaluation(cfg: BaselineEvalConfig, base_data_cfg: DataConfig) 
             # Setup dataset
             sampler_kwargs = {
                 "random_seed": cfg.custom_eval.custom_eval_random_seed,
+                "require_context_trajectory": bool(
+                    getattr(cfg.custom_eval, "require_context_trajectory", False)
+                ),
+                "trajectory_num_shards": int(getattr(cfg.custom_eval, "trajectory_num_shards", 1)),
+                "trajectory_shard_index": int(getattr(cfg.custom_eval, "trajectory_shard_index", 0)),
             }
 
             if cfg.reward_model == "roboreward":
@@ -594,7 +650,12 @@ def run_baseline_evaluation(cfg: BaselineEvalConfig, base_data_cfg: DataConfig) 
                     if hasattr(cfg.model_config, "__dataclass_fields__")
                     else cfg.model_config.__dict__
                 )
-                batch_results = process_batched_rbm_samples(dataset, model, batch_size=model_config_dict["batch_size"])
+                batch_results = process_batched_rbm_samples(
+                    dataset,
+                    model,
+                    batch_size=model_config_dict["batch_size"],
+                    decode_workers=model_config_dict.get("decode_workers", 1),
+                )
                 eval_results.extend(batch_results)
             else:
                 # For other models, process samples one at a time

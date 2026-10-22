@@ -5,6 +5,7 @@ This is a generic converter that works with any dataset-specific loader.
 """
 
 import os
+import re
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"  # hide INFO/WARN/ERROR; only FATAL remains
 import multiprocessing as mp
@@ -81,6 +82,33 @@ def get_trajectory_subdir_path(trajectory_idx: int, files_per_subdir: int = 1000
     """
     subdir_index = trajectory_idx // files_per_subdir
     return f"batch_{subdir_index:04d}"
+
+
+def get_trajectory_video_paths(
+    trajectory_idx: int,
+    trajectory: dict,
+    output_dir: str,
+    dataset_name: str,
+) -> tuple[str, str]:
+    """Return full and portable paths for one converted trajectory video.
+
+    Most loaders retain the legacy enumeration-based path. Loaders such as
+    RoboFAC can provide ``output_video_key`` derived from the immutable source
+    path, preventing metadata regrouping from silently reusing another video's
+    numbered output.
+    """
+    output_video_key = trajectory.get("output_video_key")
+    if output_video_key is None:
+        subdir_name = get_trajectory_subdir_path(trajectory_idx)
+        filename = f"trajectory_{trajectory_idx:04d}.mp4"
+    else:
+        output_video_key = str(output_video_key)
+        if re.fullmatch(r"[A-Za-z0-9_-]{8,128}", output_video_key) is None:
+            raise ValueError(f"Invalid output_video_key: {output_video_key!r}")
+        subdir_name = "videos"
+        filename = f"trajectory_{output_video_key}.mp4"
+    relative_path = os.path.join(dataset_name.lower(), subdir_name, filename)
+    return os.path.join(output_dir, relative_path), relative_path
 
 
 # Global dataset features definition
@@ -164,11 +192,12 @@ def process_single_trajectory(args):
 
     try:
         # Create output directory for this trajectory with subdirectory structure
-        subdir_name = get_trajectory_subdir_path(trajectory_idx)
-        full_video_path = os.path.join(
-            output_dir, dataset_name.lower(), subdir_name, f"trajectory_{trajectory_idx:04d}.mp4"
+        full_video_path, relative_video_path = get_trajectory_video_paths(
+            trajectory_idx,
+            trajectory,
+            output_dir,
+            dataset_name,
         )
-        relative_video_path = os.path.join(dataset_name.lower(), subdir_name, f"trajectory_{trajectory_idx:04d}.mp4")
         os.makedirs(os.path.dirname(full_video_path), exist_ok=True)
 
         # Process trajectory (lang_vector is already computed)
@@ -262,9 +291,11 @@ def convert_dataset_to_hf_format(
             tqdm(zip(trajectories, lang_vectors, strict=False), desc="Processing trajectories")
         ):
             # Create output directory for this trajectory with subdirectory structure
-            subdir_name = get_trajectory_subdir_path(trajectory_idx)
-            trajectory_dir = os.path.join(
-                output_dir, dataset_name.lower(), subdir_name, f"trajectory_{trajectory_idx:04d}.mp4"
+            trajectory_dir, relative_video_path = get_trajectory_video_paths(
+                trajectory_idx,
+                trajectory,
+                output_dir,
+                dataset_name,
             )
             os.makedirs(os.path.dirname(trajectory_dir), exist_ok=True)
 
@@ -279,6 +310,8 @@ def convert_dataset_to_hf_format(
             )
             if processed_trajectory is None:
                 continue
+            if "frames" in processed_trajectory:
+                processed_trajectory["frames"] = relative_video_path
             all_entries.append(processed_trajectory)
     else:
         # Parallel processing
@@ -340,6 +373,9 @@ def convert_dataset_to_hf_format(
         # "preference_group_id": [entry.get("preference_group_id") for entry in all_entries],
         # "preference_rank": [entry.get("preference_rank") for entry in all_entries],
     }
+    include_source_path = all("source_path" in entry for entry in all_entries)
+    if include_source_path:
+        data_dict["source_path"] = [entry["source_path"] for entry in all_entries]
 
     # Set frames feature based on video mode
     features_dict = BASE_FEATURES.copy()
@@ -347,6 +383,8 @@ def convert_dataset_to_hf_format(
         features_dict["frames"] = datasets.Value("string")  # Video file paths as strings
     else:
         features_dict["frames"] = datasets.Sequence(datasets.Image())
+    if include_source_path:
+        features_dict["source_path"] = datasets.Value("string")
 
     features = datasets.Features(features_dict)
     dataset = Dataset.from_dict(data_dict, features=features)

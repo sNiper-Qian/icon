@@ -260,6 +260,36 @@ def test_preference_splits_trajectories_and_context_has_no_progress_token():
     assert output.hidden_states.shape[1] == 7
 
 
+def test_context_progress_token_is_added_but_not_supervised():
+    torch.manual_seed(3)
+    config = _tiny_config()
+    processor = SimpleNamespace(tokenizer=_FakeTokenizer())
+    model_config = SimpleNamespace(progress_loss_type="discrete", progress_discrete_bins=5)
+    model = QwenVisionT5CausalRBM(
+        config,
+        processor=processor,
+        tokenizer=processor.tokenizer,
+        vision_encoder=_FakeVisionEncoder(8),
+        model_config=model_config,
+    ).eval()
+    input_ids = torch.tensor([[10, 20, 11, 10, 20, 11, 12, 10, 20, 11, 13]])
+    output, _ = model(
+        input_ids=input_ids,
+        pixel_values=torch.randn(3, 8),
+        image_grid_thw=torch.tensor([[1, 1, 1], [1, 1, 1], [1, 1, 1]]),
+        text_embeddings=torch.randn(1, 3, 6),
+        text_attention_mask=torch.ones(1, 3, dtype=torch.bool),
+        sample_type="preference",
+        context_frame_counts=torch.tensor([1]),
+        context_progress_token_counts=torch.tensor([1]),
+    )
+
+    assert output.progress_logits["A"].shape == (1, 1, 5)
+    assert output.progress_logits["B"].shape == (1, 1, 5)
+    # One extra hidden state is present for context, but supervised output lengths are unchanged.
+    assert output.hidden_states.shape[1] == 8
+
+
 def test_checkpoint_round_trip(tmp_path, monkeypatch):
     torch.manual_seed(2)
     config = _tiny_config()

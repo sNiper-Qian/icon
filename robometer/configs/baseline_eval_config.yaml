@@ -12,11 +12,16 @@ defaults:
 # model_path is set in reward_model/*.yaml files, but can be overridden here
 # model_path: null  # Override model path if needed (HuggingFace repo ID or local path)
 max_frames: 32  # Maximum frames for models (used by GVL and potentially others)
+dataset_backend_override: null  # Optional RBM-only override: processed or raw
+require_same_source_and_view_override: null  # Optional RBM context matching override
 
 # Custom evaluation configuration
 # This specifies which evaluation types and datasets to run
 custom_eval:
   eval_types: ["quality_preference"]  # Options: ["quality_preference", "reward_alignment", "policy_ranking", "confusion_matrix"]
+  require_context_trajectory: false  # Exclude trajectories without an eligible context before sampling
+  trajectory_num_shards: 1  # Deterministically shard eligible trajectories for parallel evaluation
+  trajectory_shard_index: 0  # Zero-based shard index
   quality_preference: ["aliangdw_metaworld_metaworld_eval"]  # Datasets for preference evaluation
   reward_alignment: ["aliangdw_metaworld_metaworld_eval"]  # Datasets for progress evaluation
   policy_ranking: [aliangdw_usc_xarm_policy_ranking_usc_xarm_policy_ranking,aliangdw_usc_franka_policy_ranking_usc_franka_policy_ranking,aliangdw_utd_so101_policy_ranking_utd_so101_policy_ranking,jesbu1_mit_franka_p-rank_rfm_mit_franka_p-rank_rfm,jesbu1_utd_so101_clean_policy_ranking_top_utd_so101_clean_policy_ranking_top,jesbu1_utd_so101_clean_policy_ranking_wrist_utd_so101_clean_policy_ranking_wrist,jesbu1_usc_koch_p_ranking_rfm_usc_koch_p_ranking_all]  # Datasets for progress evaluation

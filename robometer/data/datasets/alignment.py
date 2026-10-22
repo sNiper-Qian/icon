@@ -6,7 +6,7 @@ import random
 from typing import Any
 
 from robometer.data.dataset_types import AlignmentSample
-from robometer.data.datasets.base import BaseDataset, _tuple_random_state, camera_view_from_trajectory
+from robometer.data.datasets.base import BaseDataset, _tuple_random_state, context_source_and_view
 from robometer.data.samplers.base import RBMBaseSampler
 from robometer.utils.logger import get_logger
 
@@ -112,7 +112,9 @@ class AlignmentDataset(BaseDataset):
                 grouped_indices: dict[tuple[str | None, str | None], list[int]] = {}
                 for trajectory_idx in valid_by_id.values():
                     item = self.dataset[trajectory_idx]
-                    source_view = (item.get("data_source"), camera_view_from_trajectory(item))
+                    source_view = context_source_and_view(item)
+                    if source_view is None:
+                        continue
                     grouped_indices.setdefault(source_view, []).append(trajectory_idx)
                 for source_view, trajectory_indices in grouped_indices.items():
                     if len(trajectory_indices) >= 2:

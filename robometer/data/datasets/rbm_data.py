@@ -1,6 +1,6 @@
 import random
 
-from robometer.data.datasets.base import BaseDataset, _tuple_random_state, random_offset_subsample_indices
+from robometer.data.datasets.base import BaseDataset, _tuple_random_state, evenly_spaced_subsample_indices
 from robometer.data.samplers.pref import PrefSampler
 from robometer.data.samplers.progress import ProgressSampler
 from robometer.data.dataset_category import is_preference_only

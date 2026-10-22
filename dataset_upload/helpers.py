@@ -366,6 +366,7 @@ def create_hf_trajectory(
     preference_rank = traj_dict.get("preference_rank", None)
     partial_success = traj_dict.get("partial_success", None)
     data_source = traj_dict.get("data_source", dataset_name)
+    source_path = traj_dict.get("source_path")
 
     # Create dataset trajectory
     trajectory = {
@@ -380,6 +381,8 @@ def create_hf_trajectory(
         "preference_rank": preference_rank,
         "partial_success": partial_success,
     }
+    if source_path is not None:
+        trajectory["source_path"] = str(source_path)
 
     return trajectory
 

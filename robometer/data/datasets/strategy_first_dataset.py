@@ -1,16 +1,16 @@
 from collections import defaultdict
-from typing import Dict, List, Optional, Any
 from random import Random
+from typing import Any
 
-from robometer.data.datasets.base import BaseDataset, _tuple_random_state
-from robometer.data.samplers.pref import PrefSampler
-from robometer.data.samplers.progress import ProgressSampler
-from robometer.data.datasets.helpers import DataGenStrat
 from robometer.data.dataset_category import (
+    is_paired_ds,
     is_preference_only,
     is_suboptimal_fail_ds,
-    is_paired_ds,
 )
+from robometer.data.datasets.base import BaseDataset, _tuple_random_state
+from robometer.data.datasets.helpers import DataGenStrat
+from robometer.data.samplers.pref import PrefSampler
+from robometer.data.samplers.progress import ProgressSampler
 from robometer.utils.logger import get_logger
 
 logger = get_logger()
@@ -59,6 +59,7 @@ class StrategyFirstDataset(BaseDataset):
         self.sample_type_ratio = config.sample_type_ratio
         self.max_samples = max_samples
         self.data_len = len(self.dataset)
+        self._strategy_filtered_indices_cache = {}
 
         # Build source indices for efficient uniform sampling
         self.source_indices = defaultdict(list)
@@ -168,7 +169,7 @@ class StrategyFirstDataset(BaseDataset):
         strategy = self._select_strategy(sample_type)
         if strategy is None:
             # Fallback: try to generate sample without specific strategy
-            logger.trace(f"[StrategyFirstDataset] No strategy selected, using sampler default")
+            logger.trace("[StrategyFirstDataset] No strategy selected, using sampler default")
             return self._maybe_attach_context_trajectory(self._generate_without_specific_strategy(sample_type))
 
         logger.trace(
@@ -237,7 +238,7 @@ class StrategyFirstDataset(BaseDataset):
         prob = self._local_random.random()
         cumulative_prob = 0.0
 
-        for sample_type, normalized_prob in zip(available_types, normalized_probs):
+        for sample_type, normalized_prob in zip(available_types, normalized_probs, strict=False):
             cumulative_prob += normalized_prob
             if prob <= cumulative_prob:
                 return sample_type
@@ -245,7 +246,7 @@ class StrategyFirstDataset(BaseDataset):
         # Fallback (should not reach here)
         return available_types[-1]
 
-    def _select_strategy(self, sample_type: str) -> Optional[DataGenStrat]:
+    def _select_strategy(self, sample_type: str) -> DataGenStrat | None:
         """Select a strategy for the given sample type based on strategy ratios."""
         strategies = []
         strategy_ratios = []
@@ -319,9 +320,9 @@ class StrategyFirstDataset(BaseDataset):
         else:
             # Equal weights fallback
             equal_weight = 1.0 / len(available_sources)
-            self.normalized_weights = {source: equal_weight for source in available_sources}
+            self.normalized_weights = dict.fromkeys(available_sources, equal_weight)
 
-    def _select_data_source(self, allowed_sources: Optional[List[str]] = None) -> str:
+    def _select_data_source(self, allowed_sources: list[str] | None = None) -> str:
         """Select a data source from allowed data sources, using weights if available.
 
         Args:
@@ -375,7 +376,7 @@ class StrategyFirstDataset(BaseDataset):
         # Uniform selection fallback
         return self._local_random.choice(available_sources)
 
-    def _filter_data_sources_by_strategy(self, strategy: Optional[DataGenStrat]) -> List[str]:
+    def _filter_data_sources_by_strategy(self, strategy: DataGenStrat | None) -> list[str]:
         """Filter data sources based on strategy requirements.
 
         Args:
@@ -410,8 +411,23 @@ class StrategyFirstDataset(BaseDataset):
         return all_sources
 
     def _filter_indices_by_strategy(
-        self, indices: List[int], data_source: str, sample_type: str, strategy: Optional[DataGenStrat]
-    ) -> List[int]:
+        self, indices: list[int], data_source: str, sample_type: str, strategy: DataGenStrat | None
+    ) -> list[int]:
+        if strategy is None:
+            return indices
+        cache_key = (data_source, sample_type, strategy)
+        cache = getattr(self, "_strategy_filtered_indices_cache", None)
+        if cache is None:
+            cache = self._strategy_filtered_indices_cache = {}
+        cached = cache.get(cache_key)
+        if cached is None:
+            cached = self._compute_filtered_indices_by_strategy(indices, data_source, sample_type, strategy)
+            cache[cache_key] = cached
+        return cached
+
+    def _compute_filtered_indices_by_strategy(
+        self, indices: list[int], data_source: str, sample_type: str, strategy: DataGenStrat | None
+    ) -> list[int]:
         """Filter indices based on strategy requirements.
 
         For SUBOPTIMAL strategy (preference), filters to only include indices from tasks
@@ -453,7 +469,7 @@ class StrategyFirstDataset(BaseDataset):
                 f"[StrategyFirstDataset] Filtered {len(filtered)}/{len(indices)} indices for {strategy.value} strategy "
                 f"(keeping only successful trajectories)"
             )
-            return list(filtered)
+            return sorted(filtered)
 
         # Check if this is RoboArena or RoboReward (skip task filtering for these datasets)
         is_roboarena = data_source and "roboarena" in str(data_source).lower()
@@ -468,7 +484,7 @@ class StrategyFirstDataset(BaseDataset):
             if not self.tasks_with_both:
                 # No tasks with both optimal and suboptimal trajectories, return empty list
                 logger.trace(
-                    f"[StrategyFirstDataset] No tasks with both optimal and suboptimal trajectories available for SUBOPTIMAL strategy"
+                    "[StrategyFirstDataset] No tasks with both optimal and suboptimal trajectories available for SUBOPTIMAL strategy"
                 )
                 return []
 
@@ -477,20 +493,20 @@ class StrategyFirstDataset(BaseDataset):
             filtered = self.tasks_with_both_indices & indices_set
 
             if not filtered:
-                logger.trace(f"[StrategyFirstDataset] No viable indices after filtering for SUBOPTIMAL strategy")
+                logger.trace("[StrategyFirstDataset] No viable indices after filtering for SUBOPTIMAL strategy")
                 return []
 
             logger.trace(
                 f"[StrategyFirstDataset] Filtered {len(filtered)}/{len(indices)} indices for SUBOPTIMAL strategy "
                 f"(keeping only tasks with both optimal and suboptimal trajectories)"
             )
-            return list(filtered)
+            return sorted(filtered)
 
         # Other strategies don't require task-level filtering
         return indices
 
     def _generate_sample_for_type(
-        self, sample_type: str, item: Dict[str, Any], preferred_strategy: Optional[DataGenStrat] = None
+        self, sample_type: str, item: dict[str, Any], preferred_strategy: DataGenStrat | None = None
     ):
         """Generate a sample using the appropriate sampler for the sample type.
 
@@ -516,7 +532,7 @@ class StrategyFirstDataset(BaseDataset):
         # Handle non-successful trajectories: force preference-only
         if quality_label != "successful" and sample_type != "pref":
             if self.pref_sampler is not None:
-                logger.trace(f"[StrategyFirstDataset] Non-successful quality detected, switching to preference sampler")
+                logger.trace("[StrategyFirstDataset] Non-successful quality detected, switching to preference sampler")
                 return self.pref_sampler._generate_sample(item, preferred_strategy=preferred_strategy)
             else:
                 return None
@@ -525,7 +541,7 @@ class StrategyFirstDataset(BaseDataset):
         if is_preference_only(data_source) and sample_type != "pref":
             if self.pref_sampler is not None:
                 logger.trace(
-                    f"[StrategyFirstDataset] Preference-only data source detected, switching to preference sampler"
+                    "[StrategyFirstDataset] Preference-only data source detected, switching to preference sampler"
                 )
                 return self.pref_sampler._generate_sample(item, preferred_strategy=preferred_strategy)
             else:
@@ -537,9 +553,9 @@ class StrategyFirstDataset(BaseDataset):
     def _try_generate_sample(
         self,
         sample_type: str,
-        filtered_sources: Optional[List[str]] = None,
-        strategy: Optional[DataGenStrat] = None,
-        preferred_strategy: Optional[DataGenStrat] = None,
+        filtered_sources: list[str] | None = None,
+        strategy: DataGenStrat | None = None,
+        preferred_strategy: DataGenStrat | None = None,
         max_attempts: int = 10,
     ):
         """Helper method to try generating a sample with retry logic.
@@ -644,7 +660,7 @@ class StrategyFirstDataset(BaseDataset):
             logger.trace(f"[StrategyFirstDataset] Fallback sampler {fallback_sample_type} failed")
 
         # All fallback samplers failed
-        logger.error(f"[StrategyFirstDataset] All samplers (including fallbacks) failed")
+        logger.error("[StrategyFirstDataset] All samplers (including fallbacks) failed")
         raise ValueError(f"Failed to generate {failed_sample_type} sample and all fallback samplers also failed")
 
     def _generate_without_specific_strategy(self, sample_type: str):

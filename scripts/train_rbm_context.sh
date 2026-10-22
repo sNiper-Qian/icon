@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Context-conditioned variant of the published aliangdw/Robometer-4B config.
 # Intentional differences from that config:
-#   1. raw parquet/MP4 data instead of the original preprocessed backend;
-#   2. context-only conditioning instead of task-language conditioning.
+#   1. context-only conditioning instead of task-language conditioning;
+#   2. pair-keyed DTW progress labels planned for the processed backend.
 #
 # The published config resumed from an internal step-3000 checkpoint that is
 # not publicly available with optimizer state. Set ROBOMETER_RESUME_FROM_CHECKPOINT
@@ -12,9 +12,38 @@ set -euo pipefail
 
 export ROBOMETER_DATASET_PATH="${ROBOMETER_DATASET_PATH:-/data/robometer_raw_datasets}"
 export ROBOMETER_RAW_METADATA_CACHE_PATH="${ROBOMETER_RAW_METADATA_CACHE_PATH:-/data/robometer_raw_metadata_cache}"
+export ROBOMETER_PROCESSED_DATASETS_PATH="${ROBOMETER_PROCESSED_DATASETS_PATH:-/share/cqian/robometer_processed_datasets}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 
 NUM_PROCESSES="${NUM_PROCESSES:-2}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DEFAULT_PAIR_DTW_LABEL_CACHE="${REPO_ROOT}/logs/rbm_1m_host_alignment_processed_full_parameter_strict_matching/ckpt-eval_loss=-1.0172_step=3250/embedding_cache_rbm_1m_id_16frames_strict/dtw_pair_label_cache_monotonic"
+DEFAULT_MIXED_PAIR_DTW_LABEL_CACHE="${REPO_ROOT}/logs/rbm_1m_host_alignment_processed_full_parameter_strict_matching/ckpt-eval_loss=-1.0172_step=3250/embedding_cache_rbm_1m_id_16frames_strict/dtw_pair_label_cache_monotonic_with_short"
+DEFAULT_PROCESSED_PAIR_DTW_LABEL_CACHE="${REPO_ROOT}/logs/rbm_1m_host_alignment_processed_full_parameter_strict_matching/ckpt-eval_loss=-1.0172_step=3250/embedding_cache_rbm_1m_id_16frames_strict/dtw_pair_label_cache_monotonic_processed_complete"
+if [[ -z "${DTW_PAIR_LABEL_CACHE:-}" \
+    && -f "${DEFAULT_PROCESSED_PAIR_DTW_LABEL_CACHE}/manifest.json" ]] \
+    && grep -q '"complete": true' "${DEFAULT_PROCESSED_PAIR_DTW_LABEL_CACHE}/manifest.json"; then
+    DTW_PAIR_LABEL_CACHE="${DEFAULT_PROCESSED_PAIR_DTW_LABEL_CACHE}"
+elif [[ -z "${DTW_PAIR_LABEL_CACHE:-}" \
+    && -f "${DEFAULT_MIXED_PAIR_DTW_LABEL_CACHE}/manifest.json" ]] \
+    && grep -q '"complete": true' "${DEFAULT_MIXED_PAIR_DTW_LABEL_CACHE}/manifest.json"; then
+    DTW_PAIR_LABEL_CACHE="${DEFAULT_MIXED_PAIR_DTW_LABEL_CACHE}"
+elif [[ -z "${DTW_PAIR_LABEL_CACHE:-}" \
+    && -f "${DEFAULT_PAIR_DTW_LABEL_CACHE}/manifest.json" ]] \
+    && grep -q '"complete": true' "${DEFAULT_PAIR_DTW_LABEL_CACHE}/manifest.json"; then
+    DTW_PAIR_LABEL_CACHE="${DEFAULT_PAIR_DTW_LABEL_CACHE}"
+fi
+
+PAIR_DTW_OVERRIDES=()
+if [[ -n "${DTW_PAIR_LABEL_CACHE:-}" ]]; then
+    PAIR_DTW_OVERRIDES+=(
+        data.progress_pred_type=dtw
+        "data.dtw_label_cache_path='${DTW_PAIR_LABEL_CACHE}'"
+        data.dtw_pair_cache_require_hit=true
+    )
+fi
 
 
 accelerate launch \
@@ -40,11 +69,13 @@ accelerate launch \
     model.use_multi_image=true \
     model.use_per_frame_progress_token=true \
     data.dataset_type=strategy_first \
-    data.dataset_backend=raw \
+    data.dataset_backend=processed \
     data.conditioning_mode=language_context \
+    data.include_language_with_context=true \
     data.language_condition_dropout_prob=1.0 \
     data.context_condition_dropout_prob=0.0 \
     data.context_frames=8 \
+    data.add_context_progress_tokens=true \
     data.require_same_source_and_view=true \
     'data.train_datasets=[rbm-1m-id]' \
     'data.eval_datasets=[rbm-1m-ood]' \
@@ -101,7 +132,7 @@ accelerate launch \
     training.vision_encoder_lr=5e-6 \
     training.vision_encoder_num_layers=3 \
     training.logging_steps=1 \
-    training.exp_name=rbm_1m_context_raw_full_parameter \
+    training.exp_name=rbm_1m_context_processed_full_parameter \
     'custom_eval.eval_types=[reward_alignment,policy_ranking]' \
     'custom_eval.reward_alignment=[rbm-1m-ood]' \
     'custom_eval.policy_ranking=[rbm-1m-ood]' \
@@ -122,4 +153,5 @@ accelerate launch \
     logging.save_best.save_every=250 \
     'logging.log_to=[wandb]' \
     logging.wandb_project=robometer \
+    "${PAIR_DTW_OVERRIDES[@]}" \
     "$@"

@@ -49,6 +49,7 @@ def should_compute_progress(
     data_source: str = None,
     is_chosen: bool = False,
     partial_success: float | None = None,
+    progress_label_valid: bool = True,
 ) -> float:
     """
     Check if progress should be computed for a trajectory.
@@ -64,10 +65,16 @@ def should_compute_progress(
         data_source: The data source name (optional)
         is_chosen: Whether this is the chosen trajectory (traj A) in a preference sample
         partial_success: Partial success value (0-1) or None. If present, progress should be computed.
+        progress_label_valid: Whether the trajectory has a valid target for the configured progress mode.
 
     Returns:
         1.0 if progress should be computed, 0.0 otherwise
     """
+
+    # Invalid targets may still be carried for batching and success-label
+    # construction, but must not supervise the progress head.
+    if not progress_label_valid:
+        return 0.0
 
     # Mask out progress if data_source is in preference_only category
     if data_source is not None and is_preference_only_ds(data_source):
@@ -136,8 +143,10 @@ class RBMBatchCollator(BaseCollator):
         use_multi_image: bool = False,
         prog_pref: bool = False,
         use_per_frame_progress_token: bool = False,
+        add_context_progress_tokens: bool = False,
         shuffle_progress_frames: bool = False,
         conditioning_mode: str = "language",
+        include_language_with_context: bool = False,
         language_condition_dropout_prob: float = 0.0,
         context_condition_dropout_prob: float = 0.0,
         inference: bool = False,
@@ -163,14 +172,20 @@ class RBMBatchCollator(BaseCollator):
                 "Please set data.use_multi_image=True to use Molmo2 with multi-image input."
             )
         self.use_per_frame_progress_token = use_per_frame_progress_token
+        self.add_context_progress_tokens = add_context_progress_tokens
         # Validate that use_per_frame_progress_token requires use_multi_image
         if self.use_per_frame_progress_token and not self.use_multi_image:
             raise ValueError(
                 "use_per_frame_progress_token=True requires use_multi_image=True. "
                 "Per-frame progress tokens can only be added in multi-image mode."
             )
+        if self.add_context_progress_tokens and not self.use_per_frame_progress_token:
+            raise ValueError(
+                "add_context_progress_tokens=True requires use_per_frame_progress_token=True"
+            )
         self.shuffle_progress_frames = shuffle_progress_frames
         self.conditioning_mode = conditioning_mode
+        self.include_language_with_context = include_language_with_context
         self.language_condition_dropout_prob = language_condition_dropout_prob
         self.context_condition_dropout_prob = context_condition_dropout_prob
         self.inference = inference
@@ -195,6 +210,12 @@ class RBMBatchCollator(BaseCollator):
         """Sample condition dropout while guaranteeing at least one available condition."""
         if self.conditioning_mode != "language_context" or not has_context:
             return True, False
+
+        def include_required_language(use_language: bool, use_context: bool) -> tuple[bool, bool]:
+            if use_context and getattr(self, "include_language_with_context", False):
+                use_language = True
+            return use_language, use_context
+
         if self.inference:
             # Keep deterministic inference aligned with explicit modality dropout.
             # Intermediate dropout probabilities still enable both conditions.
@@ -202,7 +223,7 @@ class RBMBatchCollator(BaseCollator):
             use_context = self.context_condition_dropout_prob < 1.0
             if not use_language and not use_context:
                 return True, False
-            return use_language, use_context
+            return include_required_language(use_language, use_context)
 
         rng = np.random if rng is None else rng
         use_language = rng.random() >= self.language_condition_dropout_prob
@@ -212,7 +233,7 @@ class RBMBatchCollator(BaseCollator):
                 use_language = True
             else:
                 use_context = True
-        return use_language, use_context
+        return include_required_language(use_language, use_context)
 
     @staticmethod
     def _build_progress_prompt(task: str, use_language: bool, use_context: bool) -> str:
@@ -445,6 +466,7 @@ class RBMBatchCollator(BaseCollator):
         language_condition_used = []
         context_condition_used = []
         context_frame_counts = []
+        context_progress_token_counts = []
 
         for sample in progress_samples:
             condition_rng = self._sample_rng(sample, "condition-dropout")
@@ -485,16 +507,23 @@ class RBMBatchCollator(BaseCollator):
                     sample.context_trajectory.frames, sample.context_trajectory.frames_shape
                 )
                 context_frame_counts.append(len(context_frames))
+                context_progress_token_counts.append(
+                    len(context_frames) if self.add_context_progress_tokens else 0
+                )
                 context_field, context_extras = self._prepare_frames_for_conversation(
                     context_frames, prefix="tmp_context"
                 )
                 content_list.append({"type": "text", "text": "This is a context trajectory for the task. "})
                 self._add_vision_content_to_list(
-                    content_list, context_field, context_extras, add_progress_tokens=False
+                    content_list,
+                    context_field,
+                    context_extras,
+                    add_progress_tokens=self.add_context_progress_tokens,
                 )
                 content_list.append({"type": "text", "text": "This is the trajectory to evaluate. "})
             else:
                 context_frame_counts.append(0)
+                context_progress_token_counts.append(0)
             self._add_vision_content_to_list(content_list, video_field, content_extras)
 
             conversation = [
@@ -510,6 +539,9 @@ class RBMBatchCollator(BaseCollator):
         batch_inputs["language_condition_used"] = language_condition_used
         batch_inputs["context_condition_used"] = context_condition_used
         batch_inputs["context_frame_counts"] = torch.tensor(context_frame_counts, dtype=torch.int32)
+        batch_inputs["context_progress_token_counts"] = torch.tensor(
+            context_progress_token_counts, dtype=torch.int32
+        )
         all_have_target_progress = all(tp is not None for tp in target_progress_overrides)
         if all_have_target_progress:
             batch_inputs = self._add_progress_meta(
@@ -554,6 +586,7 @@ class RBMBatchCollator(BaseCollator):
                 sample.data_gen_strategy,
                 data_source=sample.trajectory.data_source,
                 partial_success=sample.trajectory.partial_success,
+                progress_label_valid=sample.trajectory.progress_label_valid,
             )
             for sample in progress_samples
         ]
@@ -595,6 +628,7 @@ class RBMBatchCollator(BaseCollator):
         language_condition_used = []
         context_condition_used = []
         context_frame_counts = []
+        context_progress_token_counts = []
         for i, sample in enumerate(preference_samples):
             condition_rng = self._sample_rng(sample, "condition-dropout")
             use_language, use_context = self._select_conditions(
@@ -643,15 +677,22 @@ class RBMBatchCollator(BaseCollator):
                     sample.context_trajectory.frames, sample.context_trajectory.frames_shape
                 )
                 context_frame_counts.append(len(context_frames))
+                context_progress_token_counts.append(
+                    len(context_frames) if self.add_context_progress_tokens else 0
+                )
                 context_field, context_extras = self._prepare_frames_for_conversation(
                     context_frames, prefix="tmp_context"
                 )
                 content_list.append({"type": "text", "text": "This is a context trajectory for the task. "})
                 self._add_vision_content_to_list(
-                    content_list, context_field, context_extras, add_progress_tokens=False
+                    content_list,
+                    context_field,
+                    context_extras,
+                    add_progress_tokens=self.add_context_progress_tokens,
                 )
             else:
                 context_frame_counts.append(0)
+                context_progress_token_counts.append(0)
             content_list.append({"type": "text", "text": "This is Trajectory A. "})
             self._add_vision_content_to_list(content_list, traj_a_field, content_extras)
 
@@ -676,6 +717,9 @@ class RBMBatchCollator(BaseCollator):
         batch_inputs["language_condition_used"] = language_condition_used
         batch_inputs["context_condition_used"] = context_condition_used
         batch_inputs["context_frame_counts"] = torch.tensor(context_frame_counts, dtype=torch.int32)
+        batch_inputs["context_progress_token_counts"] = torch.tensor(
+            context_progress_token_counts, dtype=torch.int32
+        )
         # Use the dynamically generated preference labels based on trajectory order
         batch_inputs["preference_labels"] = torch.tensor(preference_labels, dtype=torch.float32)
         batch_inputs = self._add_preference_meta(batch_inputs, preference_samples)
@@ -731,6 +775,7 @@ class RBMBatchCollator(BaseCollator):
                 strategy,
                 data_source=traj.data_source,
                 partial_success=traj.partial_success,
+                progress_label_valid=traj.progress_label_valid,
             )
             for traj, strategy in zip(trajectory_A_list, trajectory_A_data_gen_strategy)
         ]
@@ -740,6 +785,7 @@ class RBMBatchCollator(BaseCollator):
                 strategy,
                 data_source=traj.data_source,
                 partial_success=traj.partial_success,
+                progress_label_valid=traj.progress_label_valid,
             )
             for traj, strategy in zip(trajectory_B_list, trajectory_B_data_gen_strategy)
         ]
@@ -778,6 +824,7 @@ class RBMBatchCollator(BaseCollator):
                 data_source=sample.chosen_trajectory.data_source,
                 is_chosen=True,
                 partial_success=sample.chosen_trajectory.partial_success,
+                progress_label_valid=sample.chosen_trajectory.progress_label_valid,
             )
             for sample in preference_samples
         ]
@@ -788,6 +835,7 @@ class RBMBatchCollator(BaseCollator):
                 data_source=sample.rejected_trajectory.data_source,
                 is_chosen=False,
                 partial_success=sample.rejected_trajectory.partial_success,
+                progress_label_valid=sample.rejected_trajectory.progress_label_valid,
             )
             for sample in preference_samples
         ]

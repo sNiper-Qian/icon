@@ -229,7 +229,22 @@ def open_ended_dtw_terminal_score(
             accumulated[query_index, reference_index] = cost[query_index, reference_index] + candidates[best][0]
             path_lengths[query_index, reference_index] = candidates[best][1] + 1
 
-    terminal_costs = accumulated[-1] / path_lengths[-1].clamp_min(1)
+    # Every DP row scores the query prefix ending at that frame against all
+    # possible reference endpoints. The selected endpoint is its progress.
+    prefix_terminal_costs = accumulated / path_lengths.clamp_min(1)
+    hard_progress_indices = torch.argmin(prefix_terminal_costs, dim=1)
+    prefix_probabilities = torch.softmax(
+        -(prefix_terminal_costs - prefix_terminal_costs.min(dim=1, keepdim=True).values)
+        / terminal_temperature,
+        dim=1,
+    )
+    hard_progress_curve = reference_positions[hard_progress_indices]
+    soft_progress_curve = (prefix_probabilities * reference_positions.float()).sum(dim=1)
+    best_normalized_cost_curve = prefix_terminal_costs.gather(
+        1, hard_progress_indices[:, None]
+    ).squeeze(1)
+
+    terminal_costs = prefix_terminal_costs[-1]
     hard_terminal_index = int(torch.argmin(terminal_costs).item())
     probabilities = torch.softmax(
         -(terminal_costs - terminal_costs.min()) / terminal_temperature,
@@ -246,6 +261,9 @@ def open_ended_dtw_terminal_score(
         "terminal_entropy": entropy,
         "terminal_probabilities": probabilities.detach().cpu().tolist(),
         "terminal_normalized_costs": terminal_costs.detach().cpu().tolist(),
+        "hard_progress_curve": hard_progress_curve.detach().cpu().tolist(),
+        "soft_progress_curve": soft_progress_curve.detach().cpu().tolist(),
+        "best_normalized_cost_curve": best_normalized_cost_curve.detach().cpu().tolist(),
     }
 
 
@@ -318,10 +336,12 @@ def main() -> None:
         raise ValueError("frames must be at least 2 and terminal temperature must be positive")
 
     checkpoint = args.checkpoint.resolve()
+    eval_root = Path(os.environ.get("ROBOMETER_EVALS_DIR", "/share/cqian/robometer_evals"))
+    dataset_slug = args.dataset_key.replace("/", "_")
     output = (
         args.output
-        or checkpoint
-        / f"rbm_1m_ood_no_utd_openended_dtw_kendall_{args.frames}frames_"
+        or eval_root
+        / f"openended_dtw_{checkpoint.name}_{dataset_slug}_{args.frames}frames_"
         f"{args.trajectories_per_dataset}perdataset"
     ).resolve()
     output.mkdir(parents=True, exist_ok=True)

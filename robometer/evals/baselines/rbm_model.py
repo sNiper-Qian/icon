@@ -6,6 +6,7 @@ This class provides a unified interface for loading RBM/ReWiND models from check
 and computing progress and preference predictions.
 """
 
+import os
 import time
 import torch
 import numpy as np
@@ -21,7 +22,7 @@ from robometer.models.utils import convert_bins_to_continuous
 
 logger = get_logger()
 
-setup_loguru_logging("TRACE")
+setup_loguru_logging(os.environ.get("ROBOMETER_LOG_LEVEL", "INFO"))
 
 
 class RBMModel:

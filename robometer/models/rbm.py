@@ -453,6 +453,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         sample_type,
         timing_raw,
         context_frame_counts=None,
+        context_progress_token_counts=None,
         **kwargs,
     ):
         """Forward pass for SmolVLM model. Returns (ModelOutput, timing_raw)."""
@@ -477,7 +478,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         # Handle token-based extraction first if using per-frame progress tokens
         if self.use_per_frame_progress_token:
             progress_logits, success_logits, pref_or_sim_logits = self._process_token_extraction(
-                hidden_state, input_ids, sample_type
+                hidden_state, input_ids, sample_type, context_progress_token_counts
             )
             output.progress_logits = progress_logits
             output.success_logits = success_logits
@@ -555,6 +556,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         timing_raw,
         second_per_grid_ts=None,
         context_frame_counts=None,
+        context_progress_token_counts=None,
         **kwargs,
     ):
         """Forward pass for Qwen2.5/Qwen3 models. Returns (ModelOutput, timing_raw)."""
@@ -594,7 +596,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
 
         if self.use_per_frame_progress_token:
             progress_logits, success_logits, pref_or_sim_logits = self._process_token_extraction(
-                hidden_state, input_ids, sample_type
+                hidden_state, input_ids, sample_type, context_progress_token_counts
             )
             output.progress_logits = progress_logits
             output.success_logits = success_logits
@@ -654,6 +656,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         image_token_pooling=None,
         image_num_crops=None,
         context_frame_counts=None,
+        context_progress_token_counts=None,
         **kwargs,
     ):
         """Forward pass for Molmo2 models (multi-image only). Returns (ModelOutput, timing_raw)."""
@@ -694,7 +697,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         # Handle token-based extraction first if using per-frame progress tokens
         if self.use_per_frame_progress_token:
             progress_logits, success_logits, pref_or_sim_logits = self._process_token_extraction(
-                hidden_state, input_ids, sample_type
+                hidden_state, input_ids, sample_type, context_progress_token_counts
             )
             output.progress_logits = progress_logits
             output.success_logits = success_logits
@@ -954,6 +957,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         hidden_state: torch.Tensor,
         input_ids: torch.Tensor,
         sample_type: str,
+        context_progress_token_counts: torch.Tensor | None = None,
     ) -> tuple[dict, dict, torch.Tensor | None]:
         """
         Process token-based extraction for progress and preference predictions.
@@ -968,24 +972,59 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         success_logits = {"A": None, "B": None}
         pref_or_sim_logits = None
 
-        # Extract all <|prog_token|> hidden states (returns list of tensors when multiple tokens)
-        all_prog_token_hidden = self.extract_progress_token_hidden_states(hidden_state, input_ids)
+        if hidden_state.dim() != 3 or input_ids.dim() != 2:
+            raise ValueError("Token-based progress extraction expects batched hidden states and input IDs")
+        if hidden_state.shape[:2] != input_ids.shape:
+            raise ValueError("Hidden-state and input-ID sequence dimensions must match")
+
+        tokenizer = self.tokenizer if "SmolVLM" in self.base_model_id else self.processor.tokenizer
+        progress_token_id = tokenizer.convert_tokens_to_ids("<|prog_token|>")
+        split_token_id = tokenizer.convert_tokens_to_ids("<|split_token|>")
+        batch_size = input_ids.shape[0]
+        if context_progress_token_counts is None:
+            context_counts = [0] * batch_size
+        else:
+            if context_progress_token_counts.numel() != batch_size:
+                raise ValueError(
+                    "context_progress_token_counts must contain one value per input sequence"
+                )
+            context_counts = [int(count) for count in context_progress_token_counts.tolist()]
+
+        query_positions: list[torch.Tensor] = []
+        for batch_index, count in enumerate(context_counts):
+            positions = (input_ids[batch_index] == progress_token_id).nonzero(as_tuple=True)[0]
+            if count < 0 or count > positions.numel():
+                raise ValueError(
+                    f"Invalid context progress-token count {count} for {positions.numel()} tokens"
+                )
+            # The collator emits context images before query images, and emits a
+            # progress token immediately after each image. The first `count`
+            # progress tokens are therefore context-only conditioning states.
+            query_positions.append(positions[count:])
 
         if sample_type == "progress":
-            # For progress samples, all tokens belong to trajectory A
-            hidden_states_A = all_prog_token_hidden
+            hidden_states_A = [
+                hidden_state[batch_index, positions]
+                for batch_index, positions in enumerate(query_positions)
+            ]
             progress_logits["A"], success_logits["A"] = self._apply_heads_to_hidden_states(hidden_states_A)
         elif sample_type == "preference":
-            # For preference, assume equal number of tokens for A and B
             hidden_states_A = []
             hidden_states_B = []
-            for tokens in all_prog_token_hidden:
-                num_tokens = tokens.shape[0]
-                if num_tokens % 2 != 0:
-                    raise ValueError(f"Expected even number of <|prog_token|> tokens, got {num_tokens}")
-                mid = num_tokens // 2
-                hidden_states_A.append(tokens[:mid])
-                hidden_states_B.append(tokens[mid:])
+            for batch_index, positions in enumerate(query_positions):
+                split_positions = (input_ids[batch_index] == split_token_id).nonzero(as_tuple=True)[0]
+                if split_positions.numel() != 1:
+                    raise ValueError(
+                        "Preference samples must contain exactly one <|split_token|>, "
+                        f"got {split_positions.numel()}"
+                    )
+                split_position = split_positions[0]
+                positions_a = positions[positions < split_position]
+                positions_b = positions[positions > split_position]
+                if positions_a.numel() == 0 or positions_b.numel() == 0:
+                    raise ValueError("Preference samples must contain progress tokens on both sides of the split")
+                hidden_states_A.append(hidden_state[batch_index, positions_a])
+                hidden_states_B.append(hidden_state[batch_index, positions_b])
 
             progress_logits["A"], success_logits["A"] = self._apply_heads_to_hidden_states(hidden_states_A)
             progress_logits["B"], success_logits["B"] = self._apply_heads_to_hidden_states(hidden_states_B)
@@ -1007,6 +1046,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
         second_per_grid_ts=None,
         timing_raw=None,
         context_frame_counts=None,
+        context_progress_token_counts=None,
         # Molmo2-specific parameters
         image_grids=None,
         image_token_pooling=None,
@@ -1038,6 +1078,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                 sample_type=sample_type,
                 timing_raw=timing_raw,
                 context_frame_counts=context_frame_counts,
+                context_progress_token_counts=context_progress_token_counts,
                 **kwargs,
             )
         elif "Molmo" in self.base_model_id:
@@ -1052,6 +1093,7 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                 image_token_pooling=image_token_pooling,
                 image_num_crops=image_num_crops,
                 context_frame_counts=context_frame_counts,
+                context_progress_token_counts=context_progress_token_counts,
                 **kwargs,
             )
         else:
@@ -1067,5 +1109,6 @@ class RBM(PredictionHeadsMixin, PreTrainedModel):
                 timing_raw=timing_raw,
                 second_per_grid_ts=second_per_grid_ts,
                 context_frame_counts=context_frame_counts,
+                context_progress_token_counts=context_progress_token_counts,
                 **kwargs,
             )

@@ -210,11 +210,27 @@ class DataConfig:
         },
     )
 
+    add_context_progress_tokens: bool = field(
+        default=False,
+        metadata={
+            "help": "If True, add a <|prog_token|> after every context frame. Context token states "
+            "condition the query but are excluded from progress and success supervision. "
+            "Requires use_per_frame_progress_token=True."
+        },
+    )
+
     conditioning_mode: str = field(
         default="language",
         metadata={
             "help": "Conditioning mode: 'language' for instruction-only training or 'language_context' "
             "for language plus a same-task context trajectory."
+        },
+    )
+    include_language_with_context: bool = field(
+        default=False,
+        metadata={
+            "help": "If True, always include the task language whenever a context trajectory is used. "
+            "This overrides language-condition dropout for context-conditioned samples."
         },
     )
     language_condition_dropout_prob: float = field(
@@ -228,7 +244,7 @@ class DataConfig:
     context_frames: int = field(
         default=16,
         metadata={
-            "help": "Number of frames sampled from each context trajectory using even spacing and a random offset."
+            "help": "Number of deterministic, evenly spaced frames sampled from each context trajectory."
         },
     )
     require_same_source_and_view: bool = field(
@@ -257,6 +273,12 @@ class DataConfig:
     alignment_frame_jitter: float = field(
         default=0.15,
         metadata={"help": "Interior-frame jitter as a fraction of uniform frame spacing"},
+    )
+    alignment_include_language: bool = field(
+        default=False,
+        metadata={
+            "help": "Prepend the trajectory task language to every independently encoded alignment frame"
+        },
     )
     alignment_image_augmentation: bool = field(
         default=False,
@@ -319,7 +341,33 @@ class DataConfig:
     )
 
     progress_pred_type: str = field(
-        default="absolute_wrt_total_frames", metadata={"help": "Type of progress prediction: 'absolute' or 'relative'"}
+        default="absolute_wrt_total_frames",
+        metadata={
+            "help": "Progress targets: 'absolute_first_frame', 'relative_first_frame', "
+            "'absolute_wrt_total_frames', or cached 'dtw' labels"
+        },
+    )
+    dtw_label_cache_path: str | None = field(
+        default=None,
+        metadata={
+            "help": "Completed DTW label-cache directory; required when progress_pred_type='dtw'"
+        },
+    )
+    dtw_cache_miss_policy: str = field(
+        default="absolute",
+        metadata={
+            "help": "Progress supervision for successful trajectories absent from the DTW cache: "
+            "'absolute' uses normalized absolute-time targets; 'mask' disables progress loss"
+        },
+    )
+    dtw_pair_cache_require_hit: bool = field(
+        default=False,
+        metadata={
+            "help": "Fail instead of silently falling back when an applicable query-context "
+            "pair is absent from a pair-keyed DTW cache. Samples without context, fractional "
+            "partial-success labels, failed/suboptimal queries, and intentional different-task "
+            "negatives are exempt."
+        },
     )
 
     # Success prediction thresholds
@@ -374,6 +422,11 @@ class DataConfig:
             )
         if self.dataset_backend == "raw" and self.load_embeddings:
             raise ValueError("dataset_backend='raw' does not support precomputed embeddings")
+        if self.dtw_cache_miss_policy not in {"absolute", "mask"}:
+            raise ValueError(
+                "dtw_cache_miss_policy must be either 'absolute' or 'mask', "
+                f"got {self.dtw_cache_miss_policy!r}"
+            )
         if self.conditioning_mode not in {"language", "language_context"}:
             raise ValueError(
                 "conditioning_mode must be either 'language' or 'language_context', "
@@ -385,6 +438,10 @@ class DataConfig:
                 raise ValueError(f"{name} must be in [0, 1], got {probability}")
         if self.context_frames < 1:
             raise ValueError(f"context_frames must be at least 1, got {self.context_frames}")
+        if self.add_context_progress_tokens and not self.use_per_frame_progress_token:
+            raise ValueError(
+                "add_context_progress_tokens=True requires use_per_frame_progress_token=True"
+            )
         if self.alignment_num_frames < 2:
             raise ValueError(f"alignment_num_frames must be at least 2, got {self.alignment_num_frames}")
         if (self.alignment_min_frames is None) != (self.alignment_max_frames is None):
@@ -426,6 +483,23 @@ class CustomEvaluationConfig:
     confusion_matrix: list[str] = field(default_factory=lambda: ["aliangdw_metaworld_metaworld_eval"])
     reward_alignment: list[str] = field(default_factory=lambda: ["aliangdw_metaworld_metaworld_eval"])
     quality_preference: list[str] = field(default_factory=lambda: ["aliangdw_metaworld_metaworld_eval"])
+    require_context_trajectory: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Exclude custom-evaluation trajectories that cannot be paired with a distinct successful "
+                "context under the configured task/source/view matching rule"
+            )
+        },
+    )
+    trajectory_num_shards: int = field(
+        default=1,
+        metadata={"help": "Deterministically shard eligible custom-evaluation trajectories"},
+    )
+    trajectory_shard_index: int = field(
+        default=0,
+        metadata={"help": "Zero-based custom-evaluation trajectory shard to run"},
+    )
     comparisons_per_task: int | None = field(
         default=None,
         metadata={

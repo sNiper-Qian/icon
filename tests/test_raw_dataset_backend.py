@@ -235,3 +235,11 @@ def test_sampler_accepts_raw_video_rows(monkeypatch):
     assert trajectory.frames_shape == (4, 2, 2, 3)
     assert trajectory.frames[:, 0, 0, 0].tolist() == [0, 16, 32, 62]
     assert trajectory.target_progress == [0.03125, 0.28125, 0.53125, 1.0]
+
+    long_prefix = sampler._get_traj_from_data(
+        row, frame_indices=list(range(32)), pad_frames=False
+    )
+
+    assert long_prefix.frames_shape == (4, 2, 2, 3)
+    assert long_prefix.frames[:, 0, 0, 0].tolist() == [0, 20, 42, 62]
+    assert long_prefix.target_progress == [0.03125, 0.34375, 0.6875, 1.0]

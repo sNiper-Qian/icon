@@ -6,13 +6,17 @@ Loads MINT-SJTU/RoboFAC-dataset structure: realworld_data/<task>/videos/*.mp4 an
 Task descriptions from the dataset card: https://huggingface.co/datasets/MINT-SJTU/RoboFAC-dataset
 """
 
+import hashlib
 import json
 import re
+import uuid
 from pathlib import Path
 
-from dataset_upload.helpers import generate_unique_id, load_sentence_transformer_model
 from dataset_upload.video_helpers import load_video_frames
 from tqdm import tqdm
+
+
+ROBOFAC_ID_NAMESPACE = uuid.UUID("be46af6a-dbc7-5269-b2ed-98b815e442b6")
 
 # Official task name -> language description (from MINT-SJTU/RoboFAC-dataset dataset card).
 # Task names match the card exactly (including typos: UprightStask, PegInsetionSide).
@@ -429,12 +433,17 @@ def load_robofac_dataset(
 
     print(f"Found {len(traj_list)} trajectory videos total")
 
+    source_root = dataset_path
+    if not (source_root / "realworld_data").is_dir() and (source_root / "main").is_dir():
+        source_root = source_root / "main"
     task_data: dict[str, list[dict]] = {}
     for video_path, task_desc, quality_label, data_source in tqdm(
         traj_list, desc="Building RoboFAC trajectories"
     ):
         frame_loader = RoboFACFrameLoader(str(video_path))
         partial = 1.0 if quality_label == "successful" else 0.0
+        source_path = video_path.relative_to(source_root).as_posix()
+        output_video_key = hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:24]
         trajectory = {
             "frames": frame_loader,
             "actions": None,
@@ -443,7 +452,9 @@ def load_robofac_dataset(
             "quality_label": quality_label,
             "data_source": data_source,
             "partial_success": partial,
-            "id": generate_unique_id(),
+            "id": str(uuid.uuid5(ROBOFAC_ID_NAMESPACE, source_path)),
+            "source_path": source_path,
+            "output_video_key": output_video_key,
         }
         task_data.setdefault(task_desc, []).append(trajectory)
 
